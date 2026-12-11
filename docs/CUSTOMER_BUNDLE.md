@@ -35,7 +35,7 @@ Output, under `dist/` (ignored by git):
 
 | In the bundle | Source in this repository |
 |---|---|
-| `cmd/bao-discovery/`, `internal/bao/`, `internal/discovery/`, `internal/report/`, `policies/` | The Go packages that `./cmd/bao-discovery` depends on, including their tests. |
+| `cmd/bao-discovery/`, `internal/bao/`, `internal/discovery/`, `internal/privatefile/`, `internal/report/`, `policies/` | The Go packages that `./cmd/bao-discovery` depends on, including their tests. |
 | `go.mod` | `go.mod` |
 | `README.md` | `customer/README.md` |
 | `Makefile` | `customer/Makefile` |
@@ -99,7 +99,12 @@ UPDATE_DOCS=1 go test ./internal/discovery/ -run TestDocumentationMatchesCatalog
    generated rules shows up here as well.
 3. Run `make customer-bundle VERSION=<version>`.
 4. Open `dist/bao-discovery-<version>/README.md` and follow it as the customer
-   would: `make verify`, `make test`, `make build`.
+   would: `make verify`, `make test`, `make build`, then
+   `make policy > generated.hcl` against the lab (with `BAO_ADDR` and the
+   lab root token in `BAO_TOKEN`) and load the file with
+   `bao policy write`, to confirm that the redirected file is a valid
+   policy and nothing else. The packaging script checks the same for
+   `make static-policy`.
 5. Confirm that `LICENSE` (Apache License 2.0) is in the staged bundle. The
    file carries no copyright notice; add one if the copyright holder requires it.
 6. Send the archive and, separately, the checksum.

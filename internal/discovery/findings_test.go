@@ -29,6 +29,7 @@ func TestFindingsFromFakeCluster(t *testing.T) {
 		"TRANSIT-001": SeverityBlocker, // non-exportable key
 		"TRANSIT-002": SeverityWarn,    // exportable key
 		"TRANSIT-003": SeverityWarn,    // derived and convergent key
+		"TRANSIT-004": SeverityWarn,    // key type that Vault may not have
 		"PKI-003":     SeverityWarn,    // stored certificates and CRL URLs
 		"PKI-004":     SeverityWarn,    // ACME enabled
 		"PKI-005":     SeverityWarn,    // CEL roles
@@ -197,10 +198,10 @@ func TestFindingsWording(t *testing.T) {
 }
 
 func TestCountTitleAndTriState(t *testing.T) {
-	if got := countTitle(3, 5, 5, "transit keys are not exportable", "transit keys", "are not exportable"); got != "3 transit keys are not exportable" {
+	if got := countTitle(3, 5, 5, false, "transit keys are not exportable", "transit keys", "are not exportable"); got != "3 transit keys are not exportable" {
 		t.Errorf("full inspection: %q", got)
 	}
-	if got := countTitle(3, 5, 7, "transit keys are not exportable", "transit keys", "are not exportable"); got != "3 of 5 inspected transit keys are not exportable (2 more could not be inspected)" {
+	if got := countTitle(3, 5, 7, false, "transit keys are not exportable", "transit keys", "are not exportable"); got != "3 of 5 inspected transit keys are not exportable (2 more could not be inspected)" {
 		t.Errorf("partial inspection: %q", got)
 	}
 	if triState(nil, "x") != "unknown" || triState(map[string]any{"x": false}, "x") != "false" || triState(map[string]any{"x": true}, "x") != "true" ||

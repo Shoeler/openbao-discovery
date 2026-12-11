@@ -14,6 +14,11 @@ DISCOVERY_BIN  := $(BIN_DIR)/bao-discovery
 SEED_BIN       := $(BIN_DIR)/bao-seed
 GO_DIRS        := cmd internal policies
 
+# The version stamped into bin/bao-discovery: VERSION when given, otherwise
+# a git description of the working tree, otherwise "dev". A plain "go build"
+# without this Makefile also yields "dev".
+BUILD_VERSION  := $(or $(VERSION),$(shell git describe --tags --always --dirty 2>/dev/null),dev)
+
 LAB_STATE_DIR  := lab/.state
 LAB_OUTPUT_DIR := lab/output
 
@@ -38,7 +43,7 @@ help: ## Show this help.
 build: build-discovery build-seed ## Build both binaries (bao-discovery and bao-seed) into bin/.
 
 build-discovery: ## Build bin/bao-discovery, the read-only discovery tool.
-	go build -o $(DISCOVERY_BIN) ./cmd/bao-discovery
+	go build -ldflags "-X main.version=$(BUILD_VERSION)" -o $(DISCOVERY_BIN) ./cmd/bao-discovery
 
 build-seed: ## Build bin/bao-seed, the lab data seeder (the only tool that writes).
 	go build -o $(SEED_BIN) ./cmd/bao-seed

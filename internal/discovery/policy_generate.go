@@ -16,13 +16,6 @@ type PolicyRule struct {
 	Capabilities []string
 }
 
-// safePolicyPath restricts the namespace and mount paths that are written
-// into a generated policy. A path segment "+" or a trailing "*" would act as
-// a wildcard, and quotes or control characters could break out of the quoted
-// string, so anything outside this conservative character set is skipped and
-// reported instead.
-var safePolicyPath = regexp.MustCompile(`^[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*$`)
-
 // MountRules returns the policy rules for one mount, relative to the mount's
 // namespace. They are derived from the endpoint catalogue, so the policy
 // grants exactly the paths the collector for that mount type requests:
@@ -141,7 +134,7 @@ func GeneratePolicy(layout *Layout) (string, []string, error) {
 	for _, ns := range layout.Namespaces {
 		switch {
 		case ns.Path == "":
-		case !safePolicyPath.MatchString(ns.Path):
+		case !policies.SafePath(ns.Path):
 			skipped[ns.Path] = true
 			warnings = append(warnings, fmt.Sprintf("namespace %s is not covered: its path contains characters that are not safe in a generated policy",
 				strconv.Quote(ns.Path)))
@@ -149,9 +142,16 @@ func GeneratePolicy(layout *Layout) (string, []string, error) {
 			namespaces = append(namespaces, ns.Path)
 		}
 	}
-	static, err := policies.Generate(namespaces)
+	static, alsoSkipped, err := policies.Generate(namespaces)
 	if err != nil {
 		return "", nil, err
+	}
+	// Both sides use policies.SafePath, so this list is empty; it is still
+	// honoured, so that a namespace without its sys/ rules can never be
+	// given mount rules silently.
+	for _, ns := range alsoSkipped {
+		skipped[ns] = true
+		warnings = append(warnings, fmt.Sprintf("namespace %s is not covered: its path contains characters that are not safe in a generated policy", strconv.Quote(ns)))
 	}
 
 	var b strings.Builder
@@ -198,7 +198,7 @@ func GeneratePolicy(layout *Layout) (string, []string, error) {
 			if internalMountTypes[m.Type] {
 				continue
 			}
-			if !safePolicyPath.MatchString(m.Path) {
+			if !policies.SafePath(m.Path) {
 				w := fmt.Sprintf("mount %s in %s is not covered: its path contains characters that are not safe in a generated policy",
 					strconv.Quote(m.Path), label)
 				warnings = append(warnings, w)

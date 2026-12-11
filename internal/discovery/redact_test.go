@@ -261,6 +261,7 @@ func TestRedactStringLeavesProseAlone(t *testing.T) {
 // covered without anyone having to remember it.
 func TestScrubReportCoversEveryStringField(t *testing.T) {
 	const planted = "see postgres://svc:LEAK@db/x and password=LEAK"
+	const composed = "token hvs.LEAKabcdefghijklmnopqrstuvwxyz and s.LEAKefghijklmnopqrstuvwx"
 	rep := &Report{
 		Cluster: Cluster{
 			AuditDevices:    []AuditDevice{{Description: planted, Options: map[string]any{"file_path": planted, "nested": []any{planted, map[string]any{"deep": planted}}}}},
@@ -272,8 +273,11 @@ func TestScrubReportCoversEveryStringField(t *testing.T) {
 			SecretMounts: []*Mount{{Description: planted, Options: map[string]any{"o": planted}, Detail: &Detail{Notes: []string{planted}, Config: map[string]any{"c": planted}}}},
 			Policies:     []Policy{{Name: "p", Body: planted}},
 		}},
-		Findings: []Finding{{Title: planted, Detail: planted, Evidence: []string{planted}}},
-		Coverage: Coverage{NotCollected: []string{planted}, Collectors: []CoverageEntry{{Reasons: []string{planted}}}},
+		// Findings, summary and coverage are text the tool composes from
+		// data that is already scrubbed; they get the narrower net of
+		// RedactComposed, which must still remove anything token-shaped.
+		Findings: []Finding{{Title: composed, Detail: composed, Recommendation: composed, Evidence: []string{composed}}},
+		Coverage: Coverage{NotCollected: []string{composed}, Collectors: []CoverageEntry{{Reasons: []string{composed}, Notes: []string{composed}, Limits: []string{composed}}}},
 	}
 	ScrubReport(rep)
 	out, err := json.Marshal(rep)
@@ -312,7 +316,7 @@ func TestRedactPolicyBody(t *testing.T) {
 	if strings.Contains(got, "LEAK") {
 		t.Errorf("parameter values leaked: %s", got)
 	}
-	for _, want := range []string{`"environment"`, `"anything"    = []`, `["*"]`, `capabilities = ["create", "update"]`, `"api_value"`} {
+	for _, want := range []string{`"environment"`, `"anything" = []`, `["*"]`, `capabilities = ["create", "update"]`, `"api_value"`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("RedactPolicyBody removed %q: %s", want, got)
 		}
@@ -320,6 +324,58 @@ func TestRedactPolicyBody(t *testing.T) {
 	jsonBody := `{"path":{"x/*":{"capabilities":["read"],"allowed_parameters":{"k":["LEAK"]}}}}`
 	if got := RedactPolicyBody(jsonBody); strings.Contains(got, "LEAK") || !strings.Contains(got, `"capabilities":["read"]`) {
 		t.Errorf("JSON policy: %s", got)
+	}
+}
+
+// TestRedactPolicyBodyHostileShapes covers the shapes that defeated the
+// earlier regular-expression version: braces and brackets inside strings and
+// comments, nested values, the JSON form, upper case, and values that are
+// not lists. In every case the planted value must be gone and the text
+// after the block must still be present, or the block must be replaced as a
+// whole.
+func TestRedactPolicyBodyHostileShapes(t *testing.T) {
+	shapes := map[string]string{
+		"brace in string":       `allowed_parameters = { "p" = ["LEAK{x}"] }`,
+		"closing brace string":  `allowed_parameters = { "p" = ["}", "LEAK"] }`,
+		"bracket in string":     `allowed_parameters = { "p" = ["a]b", "LEAK"] }`,
+		"comment with brace":    "allowed_parameters = {\n  # note }\n  \"p\" = [\"LEAK\"]\n}",
+		"slash comment":         "allowed_parameters = {\n  // note ]\n  \"p\" = [\"LEAK\"]\n}",
+		"block comment":         `allowed_parameters = { /* } */ "p" = ["LEAK"] }`,
+		"nested value":          `allowed_parameters = { "p" = [{"a" = "LEAK"}, ["LEAK"]] }`,
+		"json form":             `"allowed_parameters": {"p": ["LEAK"], "q": []}`,
+		"upper case":            `ALLOWED_PARAMETERS = { "p" = ["LEAK"] }`,
+		"mixed case denied":     `Denied_Parameters = { "p" = ["LEAK"] }`,
+		"non-list value":        `allowed_parameters = { "p" = "LEAK" }`,
+		"nested block value":    `allowed_parameters = { "p" = { "q" = ["LEAK"] } }`,
+		"setting is a string":   `allowed_parameters = "LEAK"`,
+		"setting is a list":     `allowed_parameters = ["LEAK", "LEAK2"]`,
+		"setting is bare":       `allowed_parameters = LEAK`,
+		"no separator":          `allowed_parameters { "p" = ["LEAK"] }`,
+		"escaped quote":         `allowed_parameters = { "p" = ["a\"]", "LEAK"] }`,
+		"unterminated block":    `allowed_parameters = { "p" = ["LEAK"]`,
+		"unterminated string":   `allowed_parameters = { "p" = ["LEAK] }`,
+		"comment before value":  "allowed_parameters = # why\n{ \"p\" = [\"LEAK\"] }",
+		"bare parameter name":   `allowed_parameters = { p = ["LEAK"] }`,
+		"value on several rows": "denied_parameters = {\n \"p\" = [\n  \"LEAK\",\n  \"LEAK\"\n ]\n}",
+	}
+	for name, block := range shapes {
+		body := "path \"x/*\" {\n  capabilities = [\"update\"]\n  " + block + "\n}\npath \"after\" { capabilities = [\"read\"] }"
+		got := RedactPolicyBody(body)
+		if strings.Contains(got, "LEAK") {
+			t.Errorf("%s: value leaked: %s", name, got)
+		}
+		if !strings.Contains(got, `capabilities = ["update"]`) {
+			t.Errorf("%s: text before the block was lost: %s", name, got)
+		}
+		terminated := !strings.HasPrefix(name, "unterminated")
+		if terminated && !strings.Contains(got, `path "after"`) {
+			t.Errorf("%s: text after the block was lost: %s", name, got)
+		}
+	}
+	// A keyword inside a comment or an ordinary string is not a setting.
+	plain := "# allowed_parameters = { \"p\" = [\"kept\"] }\npath \"secret/allowed_parameters/x\" { capabilities = [\"read\"] }"
+	if got := RedactPolicyBody(plain); got != plain {
+		t.Errorf("text without a parameter setting was changed: %s", got)
 	}
 }
 
@@ -348,5 +404,36 @@ func TestOrdinaryURLFieldsAreNotConnectionStrings(t *testing.T) {
 	got := Sanitize(map[string]any{"jwks_url": "https://user:LEAK@idp.example.com/jwks"}).(map[string]any)
 	if strings.Contains(fmt.Sprint(got), "LEAK") {
 		t.Errorf("a password in an ordinary URL must be scrubbed: %v", got)
+	}
+}
+
+// TestPolicyParameterValuesKeptForPlanning pins which allowed_parameters
+// values survive: those of an explicit list of token and role settings, in
+// simple shapes only. Everything else keeps only the parameter name.
+func TestPolicyParameterValuesKeptForPlanning(t *testing.T) {
+	body := `path "auth/userpass/users/*" {
+  allowed_parameters = {
+    "password"       = []
+    "token_policies" = ["default", "kv-self-service"]
+    "token_ttl"      = ["1h", "8h"]
+    "password_hint"  = ["Winter2026"]
+    "data"           = ["LEAKvalue"]
+    "ttl"            = ["LEAK value with spaces"]
+    "policies"       = ["hvs.CAESIJabcdefghijklmnopqrstuvwxyz"]
+  }
+}`
+	got := RedactPolicyBody(body)
+	for _, want := range []string{`"password" = []`, `"token_policies" = ["default", "kv-self-service"]`, `"token_ttl" = ["1h", "8h"]`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	for _, secret := range []string{"Winter2026", "LEAK", "CAESIJ"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("%q survived in:\n%s", secret, got)
+		}
+	}
+	if again := RedactString(got); again != got {
+		t.Errorf("the report-wide scrub changes the scrubbed policy body:\n%s\nbecame\n%s", got, again)
 	}
 }

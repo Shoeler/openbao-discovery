@@ -31,12 +31,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // maxResponseBytes bounds how much of a single response body is read into
@@ -83,6 +86,73 @@ type Config struct {
 	// UserAgent is sent with every request so that the tool is easy to
 	// identify in the server's audit log.
 	UserAgent string
+	// UseEnvironmentProxy makes the client honour HTTP_PROXY, HTTPS_PROXY
+	// and NO_PROXY. It is off by default: a proxy named by an environment
+	// variable receives the token in clear text for http:// addresses, and
+	// nothing in the output would show that it was involved. The caller
+	// that turns this on is expected to tell the operator which proxy is
+	// used (see EnvironmentProxy).
+	UseEnvironmentProxy bool
+}
+
+// EnvironmentProxy returns the host of the proxy that the environment
+// variables HTTP_PROXY, HTTPS_PROXY and NO_PROXY select for address, or an
+// empty string when requests to address would be sent directly. Only the
+// host and port are returned; credentials in the proxy URL are left out.
+func EnvironmentProxy(address string) (string, error) {
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(address, "/")+"/v1/sys/health", nil)
+	if err != nil {
+		return "", errors.New("the server address cannot be parsed")
+	}
+	proxy, err := http.ProxyFromEnvironment(req)
+	if err != nil {
+		return "", errors.New("the proxy setting in the environment cannot be parsed")
+	}
+	if proxy == nil {
+		return "", nil
+	}
+	return CleanText(proxy.Host), nil
+}
+
+// CleanText removes characters that could change how a terminal or a text
+// viewer displays what follows: the C0 and C1 control characters (which
+// include ESC, the start of terminal escape sequences), DEL, and the Unicode
+// bidirectional override and isolate characters. Line feeds and tabs are
+// kept. Every string that comes from the server passes through this function
+// before it is printed or written to a file.
+func CleanText(s string) string {
+	clean := true
+	for _, r := range s {
+		if isUnsafeRune(r) {
+			clean = false
+			break
+		}
+	}
+	if clean && utf8.ValidString(s) {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if isUnsafeRune(r) || r == utf8.RuneError {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isUnsafeRune(r rune) bool {
+	switch {
+	case r == '\n' || r == '\t':
+		return false
+	case r < 0x20 || r == 0x7f:
+		return true
+	case r >= 0x80 && r <= 0x9f:
+		return true
+	case r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069, r == 0x200e, r == 0x200f:
+		return true
+	}
+	return false
 }
 
 // Client is a read-only OpenBao API client. It is safe for concurrent use,
@@ -99,6 +169,7 @@ type Client struct {
 	interval time.Duration
 	next     time.Time
 	log      io.Writer
+	logErr   error // first failure to write the request log
 	stats    Stats
 }
 
@@ -141,6 +212,10 @@ type APIError struct {
 	Path   string
 	// Errors are the messages from the server's {"errors": [...]} body.
 	Errors []string
+	// Warnings are the messages from the "warnings" field of an error
+	// response. Some servers explain an unsupported path there and leave
+	// "errors" empty.
+	Warnings []string
 	// RedirectHost is the host named by the Location header when the server
 	// answered with a redirect (HTTP 3xx). Only the host is kept; the full
 	// URL is not, because it may carry a path or query worth hiding.
@@ -152,6 +227,9 @@ type APIError struct {
 // Error implements the error interface. It never includes the token.
 func (e *APIError) Error() string {
 	msg := strings.Join(e.Errors, "; ")
+	if msg == "" {
+		msg = strings.Join(e.Warnings, "; ")
+	}
 	msg = strings.Join(strings.Fields(msg), " ")
 	if e.RedirectHost != "" {
 		msg = "redirect to host " + e.RedirectHost + " was not followed"
@@ -173,12 +251,18 @@ func StatusOf(err error) int {
 }
 
 // IsAbsent reports whether err is the response OpenBao gives when a path is
-// routable but there is nothing stored there: HTTP 404 with an empty error
-// list. An empty LIST and a GET of an unset configuration both look like
-// this. It is distinct from "unsupported path", which carries a message.
+// routable but there is nothing stored there: HTTP 404 with neither an error
+// message nor a warning. An empty LIST and a GET of an unset configuration
+// both look like this.
+//
+// A 404 that carries a warning is a different answer. OpenBao 2.0 and 2.1,
+// for example, answer a LIST of a KV path they do not have with HTTP 404, no
+// "errors" and the warning "Invalid path for a versioned K/V secrets
+// engine". Reading that as "empty" would report a full mount as empty, so
+// it is treated as "this path is not supported" (see IsUnsupported).
 func IsAbsent(err error) bool {
 	var ae *APIError
-	return errors.As(err, &ae) && ae.Status == http.StatusNotFound && len(ae.Errors) == 0
+	return errors.As(err, &ae) && ae.Status == http.StatusNotFound && len(ae.Errors) == 0 && len(ae.Warnings) == 0
 }
 
 // New validates cfg and returns a Client.
@@ -214,6 +298,11 @@ func New(cfg Config) (*Client, error) {
 		tlsCfg.Certificates = []tls.Certificate{pair}
 	}
 
+	// No proxy unless the caller asked for the environment's proxy.
+	var proxy func(*http.Request) (*url.URL, error)
+	if cfg.UseEnvironmentProxy {
+		proxy = http.ProxyFromEnvironment
+	}
 	c := &Client{
 		base:      base,
 		token:     cfg.Token,
@@ -224,7 +313,7 @@ func New(cfg Config) (*Client, error) {
 		stats:     Stats{ByStatus: map[string]int{}},
 		http: &http.Client{
 			Transport: &http.Transport{
-				Proxy:               http.ProxyFromEnvironment,
+				Proxy:               proxy,
 				TLSClientConfig:     tlsCfg,
 				MaxIdleConnsPerHost: 2,
 				IdleConnTimeout:     60 * time.Second,
@@ -368,6 +457,9 @@ func WithLogPath(ctx context.Context, display string) context.Context {
 
 // once sends exactly one HTTP GET request and logs it.
 func (c *Client) once(ctx context.Context, op, namespace, path string, query url.Values) (*Response, error) {
+	if c.logErr != nil {
+		return nil, c.logErr
+	}
 	if err := c.wait(ctx); err != nil {
 		return nil, err
 	}
@@ -406,11 +498,37 @@ func (c *Client) once(ctx context.Context, op, namespace, path string, query url
 		req.Header.Set("X-Vault-Namespace", ns)
 	}
 
+	// Go's HTTP transport repeats a GET on its own when a kept-alive
+	// connection turns out to be dead (for example because the server
+	// closed it). Such a repeat is a second request on the wire, and the
+	// request log promises one line per request. The trace counts how often
+	// the request was actually written, so that every write gets its line.
+	var writes atomic.Int32
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				writes.Add(1)
+			}
+		},
+	}))
+
 	start := time.Now()
 	httpResp, err := c.http.Do(req)
+	for extra := int(writes.Load()) - 1; extra > 0; extra-- {
+		c.record(op, namespace, path, 0, time.Since(start),
+			errors.New("the connection failed after the request was sent; the HTTP transport sent the request again (next line)"))
+	}
 	if err != nil {
+		// The standard library wraps the failure in a url.Error whose text
+		// contains the complete request URL. Only the cause is kept: the
+		// path is already part of the log line and of the message below, in
+		// the form the caller wants it shown (hashed with -redact-names),
+		// and the real URL must not appear next to it.
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Err != nil {
+			err = ue.Err
+		}
 		c.record(op, namespace, path, 0, time.Since(start), err)
-		// url.Error includes the URL, which never contains the token.
 		return nil, fmt.Errorf("%s %s: %w", op, path, err)
 	}
 	defer httpResp.Body.Close()
@@ -418,7 +536,7 @@ func (c *Client) once(ctx context.Context, op, namespace, path string, query url
 		// A redirect is a failed request; see CheckRedirect in New.
 		host := "unknown"
 		if loc, err := url.Parse(httpResp.Header.Get("Location")); err == nil && loc.Host != "" {
-			host = loc.Host
+			host = CleanText(loc.Host)
 		}
 		c.record(op, namespace, path, httpResp.StatusCode, time.Since(start), fmt.Errorf("redirect to host %s was not followed", host))
 		return nil, &APIError{Status: httpResp.StatusCode, Op: op, Path: path, RedirectHost: host}
@@ -446,7 +564,14 @@ func (c *Client) once(ctx context.Context, op, namespace, path string, query url
 		if errs, ok := decoded["errors"].([]any); ok {
 			for _, e := range errs {
 				if s, ok := e.(string); ok && strings.TrimSpace(s) != "" {
-					ae.Errors = append(ae.Errors, strings.TrimSpace(s))
+					ae.Errors = append(ae.Errors, strings.TrimSpace(CleanText(s)))
+				}
+			}
+		}
+		if ws, ok := decoded["warnings"].([]any); ok {
+			for _, w := range ws {
+				if s, ok := w.(string); ok && strings.TrimSpace(s) != "" {
+					ae.Warnings = append(ae.Warnings, strings.TrimSpace(CleanText(s)))
 				}
 			}
 		}
@@ -463,7 +588,7 @@ func (c *Client) once(ctx context.Context, op, namespace, path string, query url
 	if ws, ok := decoded["warnings"].([]any); ok {
 		for _, w := range ws {
 			if s, ok := w.(string); ok {
-				out.Warnings = append(out.Warnings, s)
+				out.Warnings = append(out.Warnings, CleanText(s))
 			}
 		}
 	}
@@ -497,7 +622,8 @@ func (c *Client) wait(ctx context.Context) error {
 // explains itself to an auditor.
 const RequestLogHeader = "# bao-discovery request log. One line per HTTP request sent to the server.\n" +
 	"# Every request is an HTTP GET. op=LIST means a GET with the query parameter list=true.\n" +
-	"# status=error means no HTTP response was received. A 3xx status means the server tried to\n" +
+	"# status=error means no HTTP response was received; when the HTTP transport repeated a request\n" +
+	"# after a failed connection, each transmission has its own line. A 3xx status means the server tried to\n" +
 	"# redirect; redirects are never followed. The token is never logged.\n" +
 	"# Fields: time (UTC), op, namespace, path, status, duration_ms\n"
 
@@ -523,8 +649,18 @@ func (c *Client) record(op, namespace, path string, status int, d time.Duration,
 	if err != nil && (status == 0 || (status >= 300 && status <= 399)) {
 		line += " error=" + strconv.Quote(err.Error())
 	}
-	fmt.Fprintln(c.log, line)
+	if _, werr := fmt.Fprintln(c.log, line); werr != nil && c.logErr == nil {
+		c.logErr = fmt.Errorf("%w: %v", ErrRequestLog, werr)
+	}
 }
+
+// ErrRequestLog is returned for every request after a line of the request
+// log could not be written. The promise is that every request is logged, so
+// the client stops sending requests when it can no longer keep it.
+var ErrRequestLog = errors.New("the request log could not be written")
+
+// LogError returns the first error from writing the request log, or nil.
+func (c *Client) LogError() error { return c.logErr }
 
 // DisplayAddress returns address without any user name or password it may
 // contain ("https://user:pass@host" becomes "https://host"), for use in

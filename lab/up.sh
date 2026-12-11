@@ -36,14 +36,21 @@ umask 077
 # ---------------------------------------------------------------------------
 step "Checking prerequisites"
 # ---------------------------------------------------------------------------
+# Go is not needed to create the lab, but the next steps of "make demo" (the
+# seeder and the discovery tool) are built with it. Checking it here makes a
+# missing or outdated Go fail in the first seconds instead of after the
+# cluster has been built.
+require_cmd go      "Install Go ${MIN_GO_VERSION} or newer from https://go.dev/dl/ (macOS: 'brew install go')."
+require_go_version
 require_cmd kind    "Install it from https://kind.sigs.k8s.io/docs/user/quick-start/#installation (macOS: 'brew install kind')."
 require_cmd kubectl "Install it from https://kubernetes.io/docs/tasks/tools/ (macOS: 'brew install kubectl')."
 require_cmd helm    "Install it from https://helm.sh/docs/intro/install/ (macOS: 'brew install helm')."
 require_cmd jq      "Install it from https://jqlang.github.io/jq/download/ (macOS: 'brew install jq')."
 require_cmd curl    "Install it with your operating system's package manager."
 detect_container_runtime
-ok "Tools found: kind, kubectl, helm, jq, curl."
+ok "Tools found: go, kind, kubectl, helm, jq, curl."
 ok "Container runtime: ${CONTAINER_RUNTIME}."
+check_runtime_resources
 
 requested_port="${LAB_PORT:-}"
 resolve_lab_port
@@ -70,7 +77,25 @@ if cluster_exists; then
     "${CONTAINER_RUNTIME}" start "${node}" >/dev/null
   fi
   # Regenerate the kubeconfig in case lab/.state/ was removed by hand.
-  kind export kubeconfig --name "${CLUSTER_NAME}" --kubeconfig "${KUBECONFIG}" >/dev/null 2>&1
+  if ! export_output="$(kind export kubeconfig --name "${CLUSTER_NAME}" --kubeconfig "${KUBECONFIG}" 2>&1)"; then
+    die "The kubeconfig of the existing cluster could not be written to ${KUBECONFIG}: ${export_output:-kind gave no reason}. Check that the container runtime is running, or run 'lab/down.sh' and then 'lab/up.sh' to rebuild the lab."
+  fi
+  # The host port was fixed when the node container was created. Take it
+  # from the container rather than from lab/.state/, which may have been
+  # removed by hand; otherwise the default port would be recorded for a lab
+  # that listens somewhere else.
+  if actual_port="$(node_host_port "${node}")" && [ -n "${actual_port}" ]; then
+    if [ -n "${requested_port}" ] && [ "${requested_port}" != "${actual_port}" ]; then
+      die "The lab already exists and publishes the API on port ${actual_port}, but LAB_PORT=${requested_port} was requested. Run 'lab/down.sh' first to recreate the lab on a different port."
+    fi
+    if [ "${LAB_PORT}" != "${actual_port}" ]; then
+      info "The existing lab publishes the API on port ${actual_port}; using that port."
+    fi
+    LAB_PORT="${actual_port}"
+    LAB_ADDR="http://127.0.0.1:${LAB_PORT}"
+  else
+    warn "The host port of the node container '${node}' could not be read from the container runtime; assuming port ${LAB_PORT}."
+  fi
 else
   if port_in_use "${LAB_PORT}"; then
     die "Host port ${LAB_PORT} is already in use on 127.0.0.1. Choose another port, for example: LAB_PORT=8300 lab/up.sh (or 'make lab-up LAB_PORT=8300')."

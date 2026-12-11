@@ -85,3 +85,34 @@ func TestClientErrorsAndNotFound(t *testing.T) {
 		t.Errorf("List(keys) = %v, %v", keys, err)
 	}
 }
+
+// TestClientFollowsNeitherRedirectsNorProxies guards the loopback check: it
+// only inspects the address the seeder was given, so nothing may carry a
+// request (and the root token) to another host afterwards.
+func TestClientFollowsNeitherRedirectsNorProxies(t *testing.T) {
+	elsewhere := 0
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		elsewhere++
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	defer other.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "root-token-value")
+	if _, err := client.Write("secret/data/app", map[string]any{"k": "v"}); err == nil {
+		t.Error("a redirected write must be reported as an error")
+	}
+	if _, err := client.Read("secret/data/app"); err == nil {
+		t.Error("a redirected read must be reported as an error")
+	}
+	if elsewhere != 0 {
+		t.Errorf("%d request(s) followed the redirect to another host", elsewhere)
+	}
+	transport, ok := client.http.Transport.(*http.Transport)
+	if !ok || transport.Proxy != nil {
+		t.Error("the seeder client must not use a proxy from the environment")
+	}
+}

@@ -83,10 +83,56 @@ stored at a path, and the tool probes a few optional OpenBao-specific paths.
 
 ## report.json
 
-`schema_version` is currently `1.1`. Version 1.1 differs from 1.0 in three
-places: a namespace's `info` has `custom_metadata_keys` instead of
-`custom_metadata`; a namespace can have `unavailable`; and a connection
-string can be an object with `inline_credentials` instead of a string.
+`schema_version` is currently `1.3`.
+
+Version 1.3 differs from 1.2 as follows:
+
+- A namespace that was not collected (`unavailable` or `not_reached`) is
+  written with `path`, `info`, the reason and `"not_collected": true` only.
+  Its mounts, policies, identity and lease keys are absent, not zero: treat
+  an absent key as "not collected".
+- A namespace that was not collected has exactly one coverage entry
+  (collector `namespace`).
+- `requests` of a coverage entry counts only requests that were sent. A
+  collector that was skipped, or that the run did not reach, has
+  `requests: 0` and still the status `NOT COLLECTED`.
+- `cluster.versions_reported` is present when the health check, the seal
+  status and the nodes of `sys/ha-status` report different versions.
+- `leases.budget_reached` is present when `-max-lease-requests` ended the
+  lease walk. `options.max_duration` records `-max-duration` when set.
+
+Version 1.2 differs from 1.1 as follows:
+
+- `summary.inventory_status` is new: for every key of `summary.inventory` it
+  says `OK` (the number is complete), `PARTIAL` (the number is a lower
+  bound) or `NOT COLLECTED` (the number is not a count). Do not use an
+  inventory number without its status.
+- `summary.inventory.acl_policies` no longer counts the built-in `root` and
+  `default` policies and the policies of the token used for the run. The
+  namespace's `acl_policies` list still contains all of them.
+- A coverage entry can have `limits` (caps such as `-max-list` that cut the
+  collector short; the status is then `PARTIAL`) and `notes` (remarks that
+  do not change the status, for example that the server version has no
+  namespaces). A status of `PARTIAL` can therefore occur with `failed: 0`.
+- Audited request headers and the rate-limit quota configuration have their
+  own coverage entries (`cluster.audit_request_headers`,
+  `cluster.rate_limit_quota_config`).
+- A namespace can have `not_reached: true` (the run stopped before it).
+- KV statistics have `versions_scheduled_for_deletion` (live versions with a
+  deletion time in the future, set by `delete_version_after`) and, rarely,
+  `versions_with_unparsed_deletion_time`. `soft_deleted_versions` now counts
+  only versions whose deletion time has passed; in 1.1 it also counted the
+  scheduled ones.
+- A transit key's `version_count` can be the string `"unknown"`.
+- `cluster` has `rate_limit_quota_count`, and optionally
+  `namespaces_unsupported` and `version_note`.
+- `options` has `tls_skip_verify_source` and `proxy`.
+- `cluster.audit_request_headers` maps each header name to `{"hmac": bool}`.
+
+Version 1.1 differs from 1.0 in three places: a namespace's `info` has
+`custom_metadata_keys` instead of `custom_metadata`; a namespace can have
+`unavailable`; and a connection string can be an object with
+`inline_credentials` instead of a string.
 
 The version changes when a field is renamed,
 removed or changes meaning. New fields may be added without changing it, so
@@ -100,7 +146,7 @@ Top-level keys:
 | `tool` | `name` and `version` of the program that wrote the report. |
 | `collected_at` | Start time of the run, RFC 3339, UTC. |
 | `duration_seconds` | Duration of the run. |
-| `target` | `address`, `start_namespace`, and `token`: the policies, type, TTL and orphan flag of the discovery token. The token and its accessor are never stored. |
+| `target` | `address`, `start_namespace`, and `token`: the policies, type, TTL, orphan flag and `namespace_path` (the namespace the token belongs to) of the discovery token. The token and its accessor are never stored. |
 | `options` | The flags the run used: limits, `kv_detail`, `include_policy_bodies`, `redact_names`, `skip`, rate limit, timeout. |
 | `cluster` | Cluster-wide facts (see below). |
 | `namespaces` | One entry per namespace, starting with the start namespace (see below). |
@@ -136,7 +182,7 @@ and is not authoritative.
 |---|---|
 | `path` | Full namespace path. The root namespace is the empty string. |
 | `info` | ID, lock and taint state, as listed by the parent namespace, and `custom_metadata_keys`: the key names of the namespace's custom metadata. The values are free text and are not stored. |
-| `unavailable` | Present when the namespace was not collected because it is locked, tainted (being deleted) or answered with HTTP 503. It holds the reason; the other keys of the namespace are then empty. |
+| `unavailable` | Present when the namespace was not collected because it is locked, tainted (being deleted) or answered with HTTP 503. It holds the reason; the other keys of the namespace are then absent and `not_collected` is `true`. |
 | `secret_mounts`, `auth_mounts` | Mounts (see below). Auth mount paths include the `auth/` prefix. |
 | `acl_policies` | `name`, optional `body`, `attributes` (non-body fields returned by the server), and `analysis`. The body is free text written by the cluster's administrators. It is scrubbed for recognisable secrets, and the literal values in `allowed_parameters` and `denied_parameters` are replaced with `[REDACTED]`, but comments and path names are stored as written: review the bodies before sharing the report, or run with `-include-policy-bodies=false`. |
 | `password_policies` | `name` and optional `body`. |
@@ -248,6 +294,7 @@ Rule identifiers:
 | Key | Content |
 |---|---|
 | `inventory` | Counts of everything that was inventoried (namespaces, mounts, policies, KV secrets and versions, roles and keys per engine, entities, groups, aliases, leases). |
+| `inventory_status` | For every key of `inventory`: `OK` (the number is complete), `PARTIAL` (the number is a lower bound; `report.md` prints "at least N") or `NOT COLLECTED` (the number is not a count). A number is a lower bound when a collector that feeds it was cut short, and also when a namespace was unavailable, not reached, or left out by the namespace cap. Never use an inventory number without its status. |
 | `secret_mounts_by_type`, `auth_mounts_by_type` | Mount counts per type, excluding the internal `sys`, `identity` and `cubbyhole` mounts. |
 | `findings_by_severity` | Number of findings per severity label. |
 | `categories` | Per category: number of `blocker`, `warn` and `info` findings. |
@@ -259,7 +306,7 @@ precision that a rule-based inventory does not have.
 
 | Key | Content |
 |---|---|
-| `collectors` | One entry per collector and place: `collector`, `namespace`, `mount`, `status`, `requests`, `failed`, `reasons`. |
+| `collectors` | One entry per collector and place: `collector`, `namespace`, `mount`, `status`, `requests` (requests sent), `failed`, `reasons`, and when present `limits` (caps such as `-max-list` or `-max-detail-reads` that cut the collection short) and `notes` (remarks that are not gaps, for example "not applicable: the storage type is not raft" or an item whose name was unsafe in a request path). |
 | `not_collected` | The entries whose status is not `OK`, each as a sentence containing `not collected: <reason>`. |
 | `requests` | `total` number of HTTP requests and `by_status` counts. |
 | `aborted` | Present when the run was interrupted or hit `-max-duration`; the report is then incomplete. |

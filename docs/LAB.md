@@ -71,26 +71,110 @@ is bound to the loopback interface.
 
 ## 2. Prerequisites
 
-| Tool | Tested with | Purpose | Install (macOS) |
+Check these before the first `make demo`. `lab/up.sh` checks the tools, the
+Go version, that the container runtime answers, and that the host port is
+free, and stops in its first seconds with a `[FAIL]` line that says what is
+missing. It also reads the memory and CPU count of the container runtime and
+prints a `[WARN]` when they are below 3072 MiB or 2 CPUs (the lab runs with
+that; 4 GiB is the recommended amount) (a warning, not a
+stop, because the numbers cannot be read on every setup). It does not check
+free disk space or network access; see the list below.
+
+### Tools
+
+"Minimum" is given only where it is known: a version the scripts enforce,
+or the oldest version the lab was actually run with. "Not established" means
+that no older version was tried, not that older versions fail. "Tested with"
+is the one combination the lab was run with.
+
+| Tool | Minimum | Tested with | Purpose |
 |---|---|---|---|
-| Docker **or** podman | podman 6.2.1 (rootless podman machine) | container runtime for kind | `brew install podman` or Docker Desktop |
-| kind | 0.33.0 | Kubernetes in a container | `brew install kind` |
-| kubectl | 1.37 | talk to the kind cluster | `brew install kubectl` |
-| Helm | 4.3 (3.x should work as well) | install the OpenBao chart | `brew install helm` |
-| jq | 1.7 | read JSON in the scripts | `brew install jq` |
-| curl | any | health checks | preinstalled |
-| Go | 1.24 or later | build `bao-seed` and `bao-discovery` | `brew install go` |
-| GNU make | any | convenience targets | preinstalled |
-| bash | 3.2 or later | the lab scripts | preinstalled |
+| Docker **or** podman | not established | podman 6.2.1, rootless podman machine on macOS. **Docker was not tested**; the scripts support it, and kind treats Docker as its default runtime. | container runtime for kind |
+| kind | not established | 0.33.0 | Kubernetes in a container |
+| kubectl | not established | 1.37 | talk to the kind cluster |
+| Helm | not established | 4.3. **Helm 3.x was not tested**; the scripts use only `helm upgrade --install` with `--repo`, which Helm 3 also has. | install the OpenBao chart |
+| jq | not established | 1.7 | read JSON in the scripts |
+| curl | not established | 8.7 | health checks |
+| Go | 1.24 (from `go.mod`; enforced by `lab/up.sh`) | 1.27 | build `bao-seed` and `bao-discovery` |
+| GNU make | 3.81 | 3.81 | convenience targets |
+| bash | 3.2 | 3.2 (the version macOS ships) | the lab scripts |
 
-Resources: give the container runtime at least **2 CPUs and 4 GiB of
-memory**; 4 CPUs and 6 GiB are comfortable. The lab needs about 2 GiB of disk
-for images.
+Only macOS on Apple silicon was tested as a host. The Linux and Windows
+instructions below follow the tools' own documentation and were not run.
 
-Network: the first run downloads the kind node image, the Helm chart and the
-OpenBao and PostgreSQL images from `docker.io`, `quay.io` and `github.io`.
+### Installing the tools
 
-`lab/up.sh` checks all of this first and tells you what is missing.
+**macOS** (Homebrew):
+
+```sh
+brew install kind kubectl helm jq go
+brew install podman        # or install Docker Desktop
+```
+
+**Linux.** Use your distribution's packages where they are recent enough,
+otherwise the upstream instructions:
+
+- Docker Engine: <https://docs.docker.com/engine/install/>, or podman:
+  <https://podman.io/docs/installation> (`sudo apt install podman`,
+  `sudo dnf install podman`)
+- kind: <https://kind.sigs.k8s.io/docs/user/quick-start/#installation>
+- kubectl: <https://kubernetes.io/docs/tasks/tools/install-kubectl-linux/>
+- Helm: <https://helm.sh/docs/intro/install/>
+- jq, curl, make: `sudo apt install jq curl make` or
+  `sudo dnf install jq curl make`
+- Go: <https://go.dev/doc/install> (distribution packages are often older
+  than 1.24)
+
+**Windows.** Use WSL2 with a Linux distribution and follow the Linux
+instructions inside it; run `make` and the scripts from the WSL shell, with
+the repository checked out inside the WSL file system. Docker Desktop with
+the WSL2 backend or podman inside WSL provides the container runtime. The
+scripts are bash scripts and are not meant to run in PowerShell or cmd.
+
+### The container runtime must be running
+
+The tools being installed is not enough; the runtime has to be started
+before `make lab-up`:
+
+- **Docker Desktop:** start the application and wait until it reports that
+  the engine is running.
+- **podman on macOS or Windows:** create the virtual machine once with
+  `podman machine init --cpus 4 --memory 6144`, then start it with
+  `podman machine start` (again after every reboot).
+- **Docker Engine or podman on Linux:** the service must be running
+  (`systemctl status docker`), or for rootless podman see below.
+
+**Resources.** Give the container runtime at least **2 CPUs and 4 GiB of
+memory**; 4 CPUs and 6 GiB are comfortable. For Docker Desktop and the podman
+machine this is the size of their virtual machine, not of your computer. To
+resize an existing podman machine:
+
+```sh
+podman machine stop
+podman machine set --cpus 4 --memory 6144
+podman machine start
+```
+
+In Docker Desktop the setting is under Settings > Resources.
+
+**Rootless podman on Linux** needs cgroup v2 with delegation of the `cpu`,
+`cpuset`, `memory` and `pids` controllers to your user; without it kind
+cannot start its node. Follow "Rootless" in the kind documentation
+(<https://kind.sigs.k8s.io/docs/user/rootless/>). On macOS the podman machine
+is already set up that way.
+
+### Other requirements
+
+- **Host port 8200 must be free** on 127.0.0.1 (a local Vault or OpenBao dev
+  server often uses it). Otherwise choose another port for the whole
+  session: `make demo LAB_PORT=8300`, and pass the same `LAB_PORT` to later
+  `make` targets or leave it out (the port is remembered in `lab/.state/`).
+- **Disk:** about 2 GiB free in the container runtime's storage for images.
+  Not checked by the scripts.
+- **Network:** the first run downloads the kind node image, the Helm chart
+  and the OpenBao and PostgreSQL images from `docker.io`, `quay.io` and
+  `github.io`. Not checked by the scripts; a failed download shows up as a
+  timeout (see Troubleshooting).
 
 **Docker or podman?** The scripts choose automatically:
 
@@ -286,22 +370,25 @@ the API answers and whether the lab has been seeded. It changes nothing.
 ### Seeded data (by `bao-seed`)
 
 The numbers are for OpenBao 2.7.3 and include the objects inside namespaces.
-`bao-seed` prints the same table at the end of every run.
+`bao-seed` prints a similar table at the end of every run. Its table counts
+the objects the seeder writes, so it is lower than this one where the server
+creates objects on its own (the fourth PKI issuer, the CA certificates among
+the stored certificates, and the entity of the Kubernetes login).
 
 | Area | Count | What is in it |
 |---|---|---|
 | OpenBao namespaces | 6 | see the next table |
 | Secrets engine mounts | 21 | 13 in the root namespace, 8 inside namespaces |
-| KV version 2 | 9 mounts, 38 secrets, 70 versions | root mounts `secret/`, `apps/` (check-and-set required, 5 versions kept), `cicd/` (seal-wrapped), `infra-local/` (`local=true`); deeply nested paths, paths with spaces, non-ASCII values, custom metadata, soft-deleted and destroyed versions, per-secret `max_versions` and `delete_version_after` |
+| KV version 2 | 10 mounts (one of them, `secret/` in `tenant-frozen`, is behind the API lock, so `bao-discovery` reports 9), 38 secrets, 70 versions written by the seeder. `bao-discovery` counts what is stored and reachable: 37 secrets and 64 stored versions in the 9 reachable mounts (its "KV secrets" total of 46 adds the 9 KV version 1 secrets) | root mounts `secret/`, `apps/` (check-and-set required, 5 versions kept), `cicd/` (seal-wrapped), `infra-local/` (`local=true`); deeply nested paths, paths with spaces, non-ASCII values, custom metadata, soft-deleted and destroyed versions, per-secret `max_versions` and `delete_version_after` |
 | KV version 1 | 2 mounts, 9 secrets | `kv-legacy/` in root, `legacy/` in `tenant-acme` |
 | Transit | 2 mounts, 16 keys | AES-128/256-GCM, ChaCha20, XChaCha20, RSA-2048/3072, Ed25519, ECDSA P-256/P-384, HMAC; exportable and non-exportable; derived; convergent; rotated to up to 4 versions; minimum decryption version raised; automatic rotation; deletion allowed; one soft-deleted key |
-| PKI | 2 mounts, 3 issuers, 4 roles, 1 CEL role, 5 certificates (1 revoked) | `pki-root/` with two root issuers (EC P-384 and RSA-3072), `pki-int/` with an intermediate signed by the root; URLs, CRL (delta CRL, automatic rebuild), automatic tidy, ACME enabled on `pki-int/` |
+| PKI | 2 mounts, 4 issuers (the seeder creates 3; `pki-int/` also stores the root certificate of its chain as an issuer without a key), 4 roles, 1 CEL role, 8 stored certificates (5 in `pki-int/`, 1 of them revoked, and 3 in `pki-root/`) | `pki-root/` with two root issuers (EC P-384 and RSA-3072), `pki-int/` with an intermediate signed by the root; URLs, CRL (delta CRL, automatic rebuild), automatic tidy, ACME enabled on `pki-int/` |
 | Database | 1 mount, 2 connections, 3 dynamic roles, 2 static roles, 2 leases | real connection to the lab PostgreSQL plus one unverifiable MySQL connection; two live dynamic credentials |
 | SSH | 1 mount, 2 issuers, 4 roles | CA roles for users and hosts, a templated user role, one OTP role |
 | TOTP | 1 mount, 3 keys | two generated, one imported |
 | Kubernetes secrets engine | 1 mount, 2 roles | configured against the kind cluster |
 | RabbitMQ | 1 mount, 2 roles | fake broker address, connection not verified |
-| Auth method mounts | 13 | root: `userpass/`, `approle/`, `approle-ci/` (`local=true`), `kubernetes/`, `jwt/`, `oidc/`, `cert/`; plus `userpass/` and `approle/` inside namespaces |
+| Auth method mounts | 13 created by the seeder (`bao-discovery` reports 19, because it also counts the built-in `token/` mount of each of the 6 reachable namespaces) | root: `userpass/`, `approle/`, `approle-ci/` (`local=true`), `kubernetes/`, `jwt/`, `oidc/`, `cert/`; plus `userpass/` and `approle/` inside namespaces |
 | Userpass | 12 users | 6 in root, 6 in namespaces; account lockout configured |
 | AppRole | 8 roles, 8 secret IDs | including a batch-token role and a role without secret ID |
 | Kubernetes auth | 3 roles | validates service accounts of the kind cluster |
@@ -311,7 +398,7 @@ The numbers are for OpenBao 2.7.3 and include the objects inside namespaces.
 | Token roles | 4 | 3 in root, 1 in `team-payments` |
 | ACL policies | 40 | 30 in root plus `bao-discovery`, 9 in namespaces; templated policies, `sudo`, explicit `deny`, wildcards (`+`, `*`), parameter constraints, wrapping TTL limits |
 | Password policies | 3 | |
-| Identity entities | 14 with 14 aliases | aliases on `userpass/`, `approle/` and `jwt/`; one entity with two aliases, one disabled, one without alias |
+| Identity entities | 15 with 15 aliases (14 created by the seeder, 1 created by OpenBao itself at the seeded Kubernetes login) | aliases on `userpass/`, `approle/` and `jwt/`; one entity with two aliases, one disabled, one without alias |
 | Identity groups | 9 internal, 3 external (3 group aliases) | one nested group, one empty group; external groups on `jwt/`, `oidc/` and `kubernetes/` |
 | OIDC provider | 2 keys, 1 assignment, 2 scopes, 2 clients, 1 provider, 1 identity token role | |
 | Login MFA | 1 TOTP method, 1 enforcement | enforced for the group `security-team` |
@@ -413,7 +500,9 @@ repository that writes to OpenBao. `bao-discovery` never writes.
 Because it creates mounts, policies, users and tokens, `bao-seed` refuses to
 run unless the address is on the local machine:
 
-- accepted: `localhost`, names ending in `.localhost`, `127.0.0.0/8`, `::1`;
+- accepted: the literal name `localhost`, `127.0.0.0/8`, `::1` (names ending
+  in `.localhost` are not accepted, because where they point depends on the
+  machine's resolver);
 - rejected: everything else, including host names that merely resolve to a
   loopback address (names are never resolved).
 
@@ -484,6 +573,9 @@ Start Docker Desktop, or for podman on macOS and Windows:
 podman machine start
 ```
 
+The container runtime has to be running before `make lab-up`; see "The
+container runtime must be running" under Prerequisites (section 2).
+
 ### podman specifics
 
 - **Rootless podman works**, including on macOS (the podman machine). The
@@ -497,18 +589,8 @@ podman machine start
   export KUBECONFIG="$PWD/lab/.state/kubeconfig"
   ```
 
-- **Rootless podman on Linux** needs cgroup v2 with delegation of the `cpu`,
-  `cpuset`, `memory` and `pids` controllers; see "Rootless" in the kind
-  documentation (<https://kind.sigs.k8s.io/docs/user/rootless/>). On macOS
-  the podman machine is already set up that way.
-- **Podman machine too small.** Check with `podman machine list`. To resize:
-
-  ```sh
-  podman machine stop
-  podman machine set --cpus 4 --memory 6144
-  podman machine start
-  ```
-
+- **Rootless podman on Linux** and **podman machine sizing** are covered in
+  "The container runtime must be running" under Prerequisites (section 2).
 - **After `podman machine stop`/`start`** the kind node container is stopped.
   `make lab-up` starts it again and unseals OpenBao.
 - **Image pulls from `docker.io` fail with a rate-limit message.** Log in
@@ -529,8 +611,9 @@ Then run `make lab-up` again.
 ### Pods stay `Pending`, or the node is under memory pressure
 
 The container runtime has too little memory or disk. Give it at least 4 GiB
-(see "Podman machine too small" above, or Docker Desktop > Settings >
-Resources), then `make lab-down && make lab-up`.
+(see "Resources" under Prerequisites in section 2), then
+`make lab-down && make lab-up`. `lab/up.sh` prints a `[WARN]` at the start
+when it can see that the runtime is too small.
 
 ### "OpenBao is already initialized, but lab/.state/init.json is missing"
 

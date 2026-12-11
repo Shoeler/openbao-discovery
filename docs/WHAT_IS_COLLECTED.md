@@ -9,7 +9,7 @@ run against production.
 
 | Guarantee | Where it is enforced | How you can verify it |
 |---|---|---|
-| Only HTTP GET requests are sent. A LIST is a GET with `?list=true`. | `internal/bao/client.go` is the only code that talks to the network, and it only ever builds GET requests. | Read `internal/bao/client.go` (one file, about 550 lines). The unit test `TestSourceContainsNoWriteVerbs` fails if another HTTP verb appears in the package. After a run, `requests.log` lists every request. The OpenBao audit log shows the same requests from the server's side. |
+| Only HTTP GET requests are sent. A LIST is a GET with `?list=true`. | `internal/bao/client.go` is the only code that talks to the network, and it only ever builds GET requests. | Read `internal/bao/client.go` (one file, about 700 lines). The unit test `TestSourceContainsNoWriteVerbs` fails if another HTTP verb appears in the package. After a run, `requests.log` lists every request. The OpenBao audit log shows the same requests from the server's side. |
 | Only the paths in this document are requested. | Collectors can only call endpoints declared in `internal/discovery/endpoints.go`. | `bao-discovery -list-paths` prints the table. The unit test `TestRunOnlySendsCataloguedGetRequests` runs a full collection against a fake server and fails on any request outside the table. `TestDocumentationMatchesCatalog` fails if this document and the code disagree. |
 | No secret values are requested. | No endpoint that returns secret values is in the table. | See "What is never read" below, and the `forbidden` lists in `internal/discovery/docs_test.go` and `discovery_test.go`. |
 | Sensitive-looking fields are redacted before anything is stored. | `internal/discovery/redact.go`. | See "Redaction" below and `redact_test.go`. |
@@ -24,6 +24,45 @@ cluster. A standby node that redirects to the active node produces coverage
 gaps instead of data. The tool prints a `[WARN]` line when the address uses
 plain `http://` and is not a loopback address, because the token would then
 cross the network unencrypted.
+
+## Tested OpenBao versions
+
+The tool was run against OpenBao 2.0.3, 2.1.1, 2.2.2, 2.3.2, 2.4.4, 2.5.5,
+2.6.6 and 2.7.3 (single-node development servers), and its KV counts were
+compared with the servers on each of them. The full seeded lab, with all
+engine types, runs on 2.7.3 only. Features that only newer releases have (namespaces from
+2.3, the `detailed-metadata` KV listing from 2.3, external keys from 2.7) are
+used according to the version the server reports. When the server reports a
+version outside 2.0 to 2.7, or one the tool cannot parse, it prints a
+`[WARN]`, adds finding `PLAT-006` to the report and uses the most
+conservative behaviour; review such a report with extra care. HashiCorp
+Vault as a source was not tested.
+
+## Limits and lower bounds
+
+Every limit that cuts collection short is reported; none is silent.
+
+- `-max-list` caps the keys accepted from one LIST. It also caps the number
+  of namespaces visited: child namespaces are sorted by name before the cap
+  applies, so the same namespaces are left out on every run. (When a single
+  LIST returns more than `-max-list` entries, which entries the server
+  returns first is up to the server.)
+- `-max-detail-reads` caps how many items of one collection are read
+  individually (roles of a mount, policies, groups, quotas). The remaining
+  items are counted but not read.
+- `-max-kv-secrets` caps the secrets visited per KV mount, and
+  `-max-lease-requests` the LIST requests spent counting leases per
+  namespace. The lease walk is depth-first, so a budget that is too small
+  still yields a count, which is then a lower bound.
+
+When a limit is reached, the collector's coverage entry is `PARTIAL` and
+lists the limit, the affected numbers are shown as "at least N" in the
+inventory, in the tables of `report.md` and in the titles of the findings,
+and finding `COV-001` lists the collector. The same applies when a request
+failed, when an area was skipped with `-skip`, and when the run was
+interrupted: every skipped area and every namespace that was not reached has
+a `NOT COLLECTED` coverage entry, and no table shows a zero for something
+that was not read.
 
 ## The discovery token and its policy
 
@@ -57,9 +96,10 @@ standard error as a `[WARN]` line.
 
 Neither part grants create, update, patch or delete on any path, so even a
 defect in the tool could not change the cluster when that token is used.
-`sudo` appears on six root-protected paths that cannot be read without it
-(`sys/audit`, `sys/config/auditing/request-headers`, `sys/config/cors`,
-`sys/config/ui/headers`, `sys/auth/<mount>/tune` and `sys/leases/lookup`);
+`sudo` appears in seven stanzas, for the root-protected paths that cannot be
+read without it (`sys/audit`, `sys/config/auditing/request-headers`,
+`sys/config/cors`, `sys/config/ui/headers`, `sys/auth/<mount>/tune`, and
+`sys/leases/lookup` with and without a prefix, which are two stanzas);
 each was verified against OpenBao 2.7.3 to answer HTTP 403 without it.
 
 The unit tests `TestGeneratedPolicyNeverGrantsSecretPaths` and
@@ -99,7 +139,7 @@ endpoints that support it and is ignored by the others.
 | Operation | Path | Why it is read |
 |---|---|---|
 | GET | `sys/health` | Initialisation, seal and standby state, server version, cluster name and ID. The query parameters only ask the server to answer with HTTP 200 on standby or sealed nodes. |
-| GET | `sys/seal-status` | Seal type (Shamir or auto-unseal), key shares and threshold, storage type, build date. |
+| GET | `sys/seal-status` | Seal type (Shamir or auto-unseal), key shares and threshold, storage type, build date (commit date on newer releases). |
 | GET | `auth/token/lookup-self` | Validates the discovery token before anything else is read. Only the policies, type, TTL and namespace of the token are kept; the token ID and accessor in the response are discarded. |
 | GET | `sys/leader` | Whether HA is enabled and which node is active. |
 | GET | `sys/ha-status` | Cluster node list with versions. |
@@ -180,8 +220,8 @@ endpoints that support it and is ignored by the others.
 |---|---|---|---|
 | kv (version 1) | LIST | `{mount}/{path}` | Key names in one folder. KV version 1 secrets are listed, never read. |
 | kv (version 2) | GET | `{mount}/config` | Mount settings: max_versions, cas_required, delete_version_after. |
-| kv (version 2) | LIST | `{mount}/detailed-metadata/{path}` | Key names in one folder together with their metadata, in a single request (OpenBao-specific). Used when permitted to keep the request count low. |
-| kv (version 2) | LIST | `{mount}/metadata/{path}` | Key names in one folder. Fallback when detailed-metadata is not available. |
+| kv (version 2) | LIST | `{mount}/detailed-metadata/{path}` | Key names in one folder together with their metadata, in a single request (OpenBao-specific). Used only on OpenBao 2.3 or later, where it keeps the request count low; never requested on older or unrecognised versions. |
+| kv (version 2) | LIST | `{mount}/metadata/{path}` | Key names in one folder. Used on OpenBao before 2.3 and on unrecognised versions, when detailed-metadata is refused, and to confirm that a mount is empty. |
 | kv (version 2) | GET | `{mount}/metadata/{path}` | Metadata of one secret: version numbers, timestamps, deletion state, and whether custom metadata is present (its keys and values are not stored). The data/ endpoint, which returns secret values, is never called. |
 | pki | LIST | `{mount}/issuers` | Issuer IDs and names. |
 | pki | GET | `{mount}/issuer/{id}` | One issuer: public certificate (parsed for subject, expiry and key algorithm, then dropped), usage, linked key ID. |
@@ -197,7 +237,7 @@ endpoints that support it and is ignored by the others.
 | transit | GET | `{mount}/keys/{name}` | Configuration of one transit key: type, versions, exportable, derived, auto-rotation. Public keys in the response are dropped. The export and backup endpoints are never called. |
 | transit | GET | `{mount}/config/keys` | Mount-level transit settings. |
 | database | LIST | `{mount}/config` | Database connection names. |
-| database | GET | `{mount}/config/{name}` | One connection: plugin name, allowed roles and connection URL. The server omits the separate password field, but it returns the connection URL as configured, so the tool stores the URL only when it uses the {{password}} template or provably contains no credential; otherwise the value is withheld. |
+| database | GET | `{mount}/config/{name}` | One connection: plugin name, allowed roles and connection URL. The server omits the separate password field. It masks the password of a URL-form connection string, but returns other forms (such as a MySQL data source name or a key=value string) as configured, so the tool stores the value only when it uses the {{password}} template or provably contains no credential; otherwise the value is withheld. |
 | database | LIST | `{mount}/roles` | Dynamic role names. |
 | database | GET | `{mount}/roles/{name}` | One dynamic role definition. The creds/ endpoint, which generates credentials, is never called. |
 | database | LIST | `{mount}/static-roles` | Static role names. |
@@ -297,18 +337,29 @@ three layers.
 `internal/discovery/redact.go` before it is stored. A field has its value
 replaced with `[REDACTED]` when its name
 
-- contains `password`, `passwd`, `passphrase`, `bindpass`, `secret`, `token`,
-  `credential`, `hmac`, `jwt`, `private_key`, `apikey` or
-  `service_account_json`, or
+- contains `password`, `passwd`, `passphrase`, `bindpass`, `bindpw`,
+  `secret`, `token`, `credential`, `hmac`, `jwt`, `private_key`, `apikey`,
+  `accesskey`, `service_account_json`, `cookie`, `session`, `signature` or
+  `keytab`, or
 - is, or contains as an underscore-separated word, `key`, `pin`, `pass`,
-  `pwd`, `seed`, `psk`, `authorization` or `headers`.
+  `pwd`, `pw`, `seed`, `psk`, `otp`, `authorization` or `headers`.
 
 Booleans, nulls and empty values are kept, because flags such as
 `token_reviewer_jwt_set` and unset options reveal nothing. Field names that
 only describe a sensitive thing (`token_ttl`, `token_policies`,
-`secret_id_ttl`, `password_policy`, `key_type`, `public_key`,
-`allowed_headers` and similar) are not redacted; the exact rules are the
-`safeNames` and `safeSuffixes` lists in the code.
+`secret_id_ttl`, `password_policy`, `key_type`, `key_size`, `public_key`,
+`tls_key_file`, `allowed_headers` and similar) are not redacted. That
+exemption is one explicit list of exact names, `safeNames` in the code;
+there is no exemption by suffix or pattern, so a name that is not on the
+list, such as `secret_id` or `token_id`, is redacted. The price is that an
+unknown harmless setting whose name contains one of the words above is
+missing from the report.
+
+Three settings are stored although the general rule would remove them,
+because the migration needs them and they hold no secret: the name of the
+signing key an OIDC client uses (`key`), and for each audited request header
+whether its value is HMAC-ed (`hmac`), also when the header's own name looks
+sensitive.
 
 **2. Connection strings.** A database `connection_url`, a RabbitMQ
 `connection_uri` and any field named like them is not scrubbed by pattern,
@@ -336,16 +387,66 @@ field added to the report later cannot be forgotten. It replaces
 
 - any string that contains a private key PEM block (entirely), and other PEM
   data with `[PEM data omitted]`;
-- the literal after `IDENTIFIED BY` or `PASSWORD` in SQL text;
-- the value of `password=`, `pwd=`, `pass=`, `secret=`, `token=` and similar
-  key-value settings, and of `"password": "..."` in embedded JSON;
-- the password in `scheme://user:password@host` and in `user:password@host`;
-- any fragment shaped like a Vault or OpenBao token.
+- the literal after `IDENTIFIED BY` or `PASSWORD` in SQL text, in the SQL
+  quoting styles (`'..'`, `"..."`, `N'..'`, `E'..'`, `$$..$$`, with doubled
+  or backslash-escaped quotes);
+- the value after a credential key and `=` or `:` (`password=`, `pwd=`,
+  `pw=`, `client_secret:`, `"password": ...`, `Authorization:` and
+  similar), up to the closing quote or bracket, and for an unquoted value up
+  to the end of the line, because an unquoted password can contain commas,
+  semicolons, braces and spaces. The key has to end in a singular credential
+  word (`password`, `db_password`, `PGPASSWORD`, `secret_id`); a plural or a
+  longer word (`secrets:`, `token_ttl=`, a name such as
+  `card-tokenization`) is not a key. Two shapes are kept: an empty value
+  (`"password" = []`), and a number or count after a colon and a space
+  (`secret: 5 versions`). A number after `=` (`password=123456`) is
+  removed;
+- the password in `scheme://user:password@host` (also with spaces) and in
+  `user:password@host`, and a long or unusual user part of
+  `scheme://user@host`, which can be a token;
+- `Bearer` and `Basic` credentials, JSON Web Tokens, AWS access key IDs and
+  the password flag of command lines (`-pSecret`, `--password Secret`);
+- any fragment shaped like a Vault or OpenBao token (`hvs.`, `hvb.`, `hvr.`,
+  the older `s.`, `b.`, `r.` followed by 24 characters, and `s.`, `b.`, `r.`
+  followed by 64 or more characters, the form of OpenBao batch tokens). A host name
+  whose first label is `s`, `b` or `r` is recognised and kept.
+
+Control characters (including the ESC character that starts terminal escape
+sequences) and Unicode direction overrides are removed from every string
+before it is printed, logged or written to a report file, and every value in
+`report.md` is escaped so that Markdown or HTML in a mount name or
+description is shown as text and not interpreted.
+
+These value rules are applied to the data that came from the server, before
+the findings are derived from it. The sentences the tool writes itself
+(findings, summary, coverage entries) quote that scrubbed data; they pass
+through a narrower final check that removes only what cannot occur in prose:
+private-key PEM blocks and strings shaped like tokens, JSON Web Tokens or
+AWS access key IDs. Applying the value rules to the tool's own sentences
+would remove ordinary words from them.
 
 Template placeholders such as `{{password}}` are left as they are. The rules
 are deliberately greedy: a harmless value such as `contact:ops@example.com`
-in a description can lose a part. Error text from the server that ends up in
-the coverage section passes through the same scrubbing.
+in a description can lose a part, and everything after `password:` on a line
+is removed. Error text from the server that ends up in the coverage section
+passes through the same scrubbing.
+
+These rules cannot recognise every secret. A legacy token that is a bare
+UUID looks like every other UUID, and a password written into a description
+without any keyword next to it looks like any other word. Free text
+(descriptions, policy bodies, comments, role statements) must therefore be
+reviewed by a person before the report is shared; the scrubbing is a second
+line of defence behind the fact that no secret-bearing path is requested,
+not a guarantee.
+
+In ACL policy bodies, the literal values of `allowed_parameters` and
+`denied_parameters` are removed by a small scanner that understands strings,
+comments and nesting in the HCL and the JSON form. Parameter names are kept.
+Values are kept only for an explicit list of token and role settings that
+never hold a credential (`token_policies`, `token_ttl`, `ttl`, `max_ttl`,
+`type` and similar; `planningParameters` in the code), and only when they
+are short plain words, numbers or booleans.
+When a block does not have the expected shape it is replaced as a whole.
 
 ## The -redact-names option
 
@@ -355,10 +456,27 @@ groups, keys, database connections and similar objects are replaced with
 the name, and the free-form settings of those objects are reduced to a fixed
 list of non-identifying fields (the `keep` lists in the collectors).
 
-Mount paths, namespace paths, policy names, quota names and mount-level
-configuration are not hashed, because the migration plan is organised around
-them. Policy bodies usually contain path names; combine `-redact-names` with
-`-include-policy-bodies=false` if that matters to you.
+Names that appear as references inside configuration are hashed with the
+same function, so that a reference and the item it refers to carry the same
+hash: the `role` of a rate-limit quota, `default_role` of a JWT, OIDC or
+other auth mount, `allowed_roles` and the role in `default_directory_policy`
+of a PKI ACME configuration, `scopes_supported` of an OIDC provider (except
+`openid`), and the provider name at the end of an `oidc_discovery_url` or
+`issuer` that points at an identity OIDC provider. In the `path` of a
+rate-limit quota, the namespace and the mount stay readable and everything
+below the mount is hashed segment by segment.
+
+What stays readable with `-redact-names`, because the migration plan is
+organised around it: the cluster name (`cluster_name`), the descriptions of
+mounts and audit devices, namespace paths, mount paths and mount types, ACL and
+password policy names, quota names, audit device paths, plugin names, the
+names of audited request headers and custom UI headers, host names and URLs
+in mount configuration (for example `kubernetes_host`, `oidc_discovery_url`
+up to the provider name, `jwks_url`, PKI URLs), certificate subjects of PKI
+issuers, and the mount-level configuration other than the reference fields
+listed above. Policy bodies usually contain path names; combine
+`-redact-names` with `-include-policy-bodies=false` if that matters to you.
+Review these items if names of that kind are sensitive for you.
 
 The option also covers the two other places where names would otherwise
 appear:
@@ -390,10 +508,40 @@ sensitive, please tell us and do not rely on hashing alone.
   coverage section of the report.
 - A request that is answered with HTTP 429, 502, 503 or 504 is tried up to
   three times, with a pause between the attempts (a `Retry-After` header is
-  honoured, up to 5 seconds).
+  honoured, up to 5 seconds). When a connection breaks after a request was
+  sent, Go's HTTP transport sends the request once more; `requests.log` has
+  one line for each transmission, so its line count equals the number of
+  requests the server received.
+- Requests go directly to the address you give. Proxy settings in the
+  environment (`HTTP_PROXY`, `HTTPS_PROXY`) are ignored unless you pass
+  `-use-env-proxy`; the tool then prints a `[WARN]` that names the proxy and
+  records it in the report and at the top of `requests.log`. Redirects are
+  never followed.
+- KV version 2 mounts are walked with one LIST per folder on OpenBao 2.3 and
+  later (`detailed-metadata`). On OpenBao 2.0 to 2.2, and on a version the
+  tool does not recognise, that endpoint is not requested at all (2.0 and 2.1
+  do not have it, and on 2.2 it can crash the server's request handler); the
+  walk then uses one LIST per folder plus one metadata read per secret, so
+  the number of requests grows with the number of secrets. An empty answer
+  for the root of a mount is confirmed with a second listing before the
+  mount is reported as empty.
 - A namespace that is locked or tainted (being deleted) according to its
-  parent namespace receives no request at all. A namespace that answers its
-  first request with HTTP 503 (for example a sealed namespace) is not
+  parent namespace receives no request at all. A namespace that answers two
+  consecutive requests with HTTP 503 (for example a sealed namespace) is not
   queried further. Either way the report has one coverage entry that says
   why the namespace was not collected.
+- Version-dependent paths follow the oldest version the cluster reports
+  (the health check, the seal status and every node of `sys/ha-status`), so
+  that a rolling upgrade cannot select a path an older node lacks. When any
+  of these versions cannot be understood, the conservative paths are used.
+  External keys (`sys/external-keys/configs`) are requested only on 2.7 or
+  later, and the two Raft paths only when the storage type is `raft` or
+  unknown.
+- A name returned by a LIST is used in a request path only when it cannot
+  change the path's shape: a name for a single path segment that contains
+  `/`, or any name with a `.` or `..` segment, is not requested. The
+  coverage entry gets a note instead.
+- Every request is written to `requests.log`. If a line cannot be written
+  (for example because the disk is full), no further request is sent and the
+  run ends with exit code 1.
 - No leases are created and no token is created or renewed.

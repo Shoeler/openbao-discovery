@@ -101,7 +101,10 @@ The output goes to `./bao-discovery-output/<UTC timestamp>/`:
 The generated policy covers namespaces and mounts with multi-segment paths
 without further work. A run with only the static policy
 (`bin/bao-discovery -print-policy`) also succeeds, but reports the contents
-of every mount as `NOT COLLECTED`. Generate the policy again when mounts or
+of every mount as `NOT COLLECTED`, and child namespaces as `NOT COLLECTED`
+altogether. The tool was tested against OpenBao 2.0 to 2.7 (see
+[docs/WHAT_IS_COLLECTED.md](docs/WHAT_IS_COLLECTED.md)); on other versions
+it prints a `[WARN]`. Generate the policy again when mounts or
 namespaces have been added. The step-by-step guide, written for the customer,
 is [customer/README.md](customer/README.md). `bin/bao-discovery -h` lists
 every flag.

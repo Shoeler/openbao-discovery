@@ -75,7 +75,13 @@ fi
 step "Seed data"
 if [ -s "${STATE_DIR}/root-token" ]; then
   token="$(cat "${STATE_DIR}/root-token")"
-  mounts="$(curl -fsS --max-time 5 -H "X-Vault-Token: ${token}" "${LAB_ADDR}/v1/sys/mounts" | jq '.data | length')"
+  # A failing pipeline in a command substitution would end the script
+  # without a word under "set -e", so the failure is caught and explained.
+  if ! mounts="$(curl -fsS --max-time 5 -H "X-Vault-Token: ${token}" "${LAB_ADDR}/v1/sys/mounts" 2>/dev/null | jq '.data | length' 2>/dev/null)" \
+     || [ -z "${mounts}" ]; then
+    fail "The mount table could not be read from ${LAB_ADDR} with the root token in ${STATE_DIR}/root-token. The token may be stale (was the lab rebuilt?), or the active node may be sealed. Run 'make lab-up' to repair the lab."
+    exit 1
+  fi
   namespaces="$(curl -fsS --max-time 5 -H "X-Vault-Token: ${token}" "${LAB_ADDR}/v1/sys/namespaces?list=true" 2>/dev/null | jq '.data.keys | length' 2>/dev/null || echo 0)"
   # A freshly initialized cluster has only its built-in mounts (cubbyhole,
   # identity, sys); anything clearly above that means the seeder has run.

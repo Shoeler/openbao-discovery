@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -57,7 +58,7 @@ func (r *run) collectPolicies(ctx context.Context, ns *Namespace) {
 			ns.Policies = append(ns.Policies, p)
 		}
 		if len(lr.Keys) > r.opts.MaxDetailReads {
-			s.note("more ACL policies exist than -max-detail-reads allows; the remaining policies are listed by name only")
+			s.detailLimit(fmt.Sprintf("more ACL policies exist than -max-detail-reads (%d) allows; the remaining policies are listed by name only and were not analysed", r.opts.MaxDetailReads))
 		}
 	}
 
@@ -71,6 +72,9 @@ func (r *run) collectPolicies(ctx context.Context, ns *Namespace) {
 				}
 			}
 			ns.PasswordPolicies = append(ns.PasswordPolicies, p)
+		}
+		if r.opts.IncludePolicyBodies && len(lr.Keys) > r.opts.MaxDetailReads {
+			ps.detailLimit(fmt.Sprintf("more password policies exist than -max-detail-reads (%d) allows; the remaining policies are listed by name only", r.opts.MaxDetailReads))
 		}
 	}
 }
@@ -158,7 +162,7 @@ func AnalyzePolicy(body string, childNamespaces []string) *PolicyAnalysis {
 	a.UsesTemplating = strings.Contains(text, "{{identity.") || strings.Contains(text, "{{ identity.")
 	a.ReferencesEntityID = identityIDs.MatchString(text)
 	a.ReferencesAccessors = accessorShape.MatchString(text)
-	a.UsesParameterRules = paramRules.MatchString(text)
+	a.UsesParameterRules = paramRules.MatchString(unquoteKeys(text))
 	if paginationRule.MatchString(text) {
 		a.OpenBaoOnlySyntax = appendUnique(a.OpenBaoOnlySyntax, "pagination_limit")
 	}

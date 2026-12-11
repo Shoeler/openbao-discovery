@@ -50,7 +50,13 @@ func (r *run) collectPKI(ctx context.Context, ns *Namespace, m *Mount) {
 	}
 	for _, section := range pkiConfigSections {
 		if c := s.get(ctx, epPKIConfig, m.Path, section); c != nil {
-			d.Config[section] = SanitizeMap(c)
+			cfg := r.config(c)
+			if name, ok := cfg["default"].(string); ok && name != "" && (section == "issuers" || section == "keys") {
+				// The default issuer or key is a reference to an item of
+				// the mount, hashed like the item names with -redact-names.
+				cfg["default"] = r.name(name)
+			}
+			d.Config[section] = cfg
 		}
 	}
 	// Certificate serial numbers are only counted. The LIST is capped by

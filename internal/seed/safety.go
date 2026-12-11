@@ -23,8 +23,9 @@ var ErrNotLoopback = errors.New("address is not a loopback address")
 // cluster. The rule is therefore deliberately strict:
 //
 //   - The address must be an http or https URL with a host.
-//   - The host must be the literal name "localhost", a name ending in
-//     ".localhost", or a literal loopback IP address (127.0.0.0/8 or ::1).
+//   - The host must be the literal name "localhost" or a literal loopback
+//     IP address (127.0.0.0/8 or ::1). Names ending in ".localhost" are not
+//     accepted: where they point depends on the resolver of the machine.
 //   - Host names are never resolved through DNS. A name such as
 //     "bao.example.com" is rejected even if it happens to resolve to
 //     127.0.0.1, because the name says nothing about where it points
@@ -55,7 +56,11 @@ func CheckAddress(addr string, allowNonLoopback bool) error {
 // without needing a DNS lookup.
 func IsLoopbackHost(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(host, "."))
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+	// Only the literal name "localhost" is accepted. A name such as
+	// "db.localhost" is meant to resolve to the local machine, but whether
+	// it does is up to the resolver of the machine, and this function
+	// promises an answer that needs no lookup.
+	if h == "localhost" {
 		return true
 	}
 	// Strip an IPv6 zone such as "%lo0" before parsing.

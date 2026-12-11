@@ -2,27 +2,41 @@ package discovery
 
 import (
 	"context"
+	"fmt"
 	"strings"
 )
 
 // collectLeases counts leases by walking the lease ID tree with LIST
 // requests. The walk is bounded by -max-lease-requests; when the budget runs
-// out the counts are lower bounds and the result is marked as truncated.
-// Lease IDs themselves are counted and discarded. Listing leases requires
-// the sudo capability on sys/leases/lookup/*.
+// out the counts are lower bounds, the result is marked as truncated and the
+// collector as PARTIAL. Lease IDs themselves are counted and discarded.
+// Listing leases requires the sudo capability on sys/leases/lookup/*.
+//
+// The walk is depth-first. Leases sit at the leaves of the tree, below
+// folders such as auth/<mount>/login/<user>/. A breadth-first walk would
+// spend the whole budget listing the folders of a wide level (one per user
+// or role) and could end without having counted a single lease; going deep
+// first means that every part of the budget that reaches a leaf adds to the
+// count.
 func (r *run) collectLeases(ctx context.Context, ns *Namespace) {
 	out := &ns.Leases
 	out.ByPrefix = map[string]int{}
 	s := r.scope("leases", ns.Path, "")
-
-	queue := []string{""}
-	for len(queue) > 0 && ctx.Err() == nil {
-		if out.Requests >= r.opts.MaxLeaseRequests {
+	stack := []string{""}
+	for len(stack) > 0 {
+		if ctx.Err() != nil {
 			out.Truncated = true
+			s.fail("", errRunStopped)
 			return
 		}
-		prefix := queue[0]
-		queue = queue[1:]
+		if out.Requests >= r.opts.MaxLeaseRequests {
+			out.Truncated = true
+			out.BudgetReached = true
+			s.limit(fmt.Sprintf("the lease walk used its budget of -max-lease-requests (%d) with %s still unvisited; the lease counts are lower bounds", r.opts.MaxLeaseRequests, Plural(len(stack), "folder", "folders")))
+			return
+		}
+		prefix := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
 		lr := s.listShown(ctx, epLeaseList, epLeaseList.Path(r.leaseShown(ns, prefix)), prefix)
 		out.Requests++
 		if lr == nil {
@@ -36,13 +50,18 @@ func (r *run) collectLeases(ctx context.Context, ns *Namespace) {
 		if lr.Truncated {
 			out.Truncated = true
 		}
-		for _, key := range lr.Keys {
-			if strings.HasSuffix(key, "/") {
-				queue = append(queue, prefix+key)
-				continue
+		// Folders are pushed in reverse so that they are visited in the
+		// order the server listed them.
+		for i := len(lr.Keys) - 1; i >= 0; i-- {
+			if key := lr.Keys[i]; strings.HasSuffix(key, "/") {
+				stack = append(stack, prefix+key)
 			}
-			out.Total++
-			out.ByPrefix[r.leaseBucket(ns, prefix)]++
+		}
+		for _, key := range lr.Keys {
+			if !strings.HasSuffix(key, "/") {
+				out.Total++
+				out.ByPrefix[r.leaseBucket(ns, prefix)]++
+			}
 		}
 	}
 }

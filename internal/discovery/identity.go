@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -40,6 +41,7 @@ func (r *run) collectIdentity(ctx context.Context, ns *Namespace) {
 		id.GroupCount = len(lr.Keys)
 		for i, key := range lr.Keys {
 			if i >= r.opts.MaxDetailReads {
+				g.detailLimit(fmt.Sprintf("more groups exist than -max-detail-reads (%d) allows; the type and policies of the remaining groups are unknown", r.opts.MaxDetailReads))
 				id.GroupsDetailsTruncated = true
 				id.GroupTypeUnknownCount += len(lr.Keys) - i
 				break
@@ -79,14 +81,23 @@ func (r *run) collectIdentity(ctx context.Context, ns *Namespace) {
 
 	o := r.scope("identity.oidc", ns.Path, "")
 	if d := o.get(ctx, epOIDCConfig); d != nil {
-		id.OIDC.Config = SanitizeMap(d)
+		id.OIDC.Config = r.config(d)
 	}
 	id.OIDC.Providers = o.collection(ctx, epOIDCProviders, nil, itemSpec{keep: []string{"scopes_supported"}})
 	// Only the list of clients is read. The list carries the client ID and
 	// settings; the client secret is only returned by the per-client
 	// endpoint, which this tool never calls.
 	id.OIDC.Clients = o.collection(ctx, epOIDCClients, nil, itemSpec{
-		keep: []string{"client_type", "id_token_ttl", "access_token_ttl", "authorization_code", "client_credentials"},
+		keep: []string{"client_type", "id_token_ttl", "access_token_ttl", "authorization_code", "client_credentials", "key"},
+		// "key" is the NAME of the signing key the client uses, which the
+		// migration has to map; it is not key material. The field-name
+		// redaction would remove it, so it is put back here (hashed with
+		// -redact-names, like the key names in the key list).
+		derive: func(raw, attrs map[string]any) {
+			if name := str(raw, "key"); name != "" {
+				attrs["key"] = r.name(RedactString(name))
+			}
+		},
 	})
 	id.OIDC.Keys = o.collection(ctx, epOIDCKeys, epOIDCKeyRead, itemSpec{
 		keep: []string{"algorithm", "rotation_period", "verification_ttl"},

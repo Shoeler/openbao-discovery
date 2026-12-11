@@ -80,6 +80,53 @@ func (e *Endpoint) Path(args ...string) string {
 	return b.String()
 }
 
+// multiSegment reports whether an argument for the placeholder may contain
+// "/". That is the case for mount paths, for KV paths and lease prefixes,
+// and for the names of policies and quotas, which the server allows to
+// contain slashes and which stay below their fixed sys/ prefix whatever
+// they contain. Every other placeholder stands for exactly one path
+// segment.
+func (e *Endpoint) multiSegment(placeholder string) bool {
+	switch placeholder {
+	case "mount", "path", "prefix":
+		return true
+	}
+	return strings.HasPrefix(e.Template, "sys/policies/") || strings.HasPrefix(e.Template, "sys/quotas/")
+}
+
+// Check validates the arguments of a call before a path is built from them.
+//
+// Most arguments are names the server returned from a LIST. A name is data
+// chosen by whoever can write to the cluster, and the path built from it
+// must stay inside the catalogued template: a role "listed" as
+// "app1/secret-id" or "../creds/readonly" would otherwise turn a catalogued
+// read of a role definition into a request to a path that is not in the
+// catalogue and may return or even generate a credential. So an argument
+// for a single-segment placeholder must not contain "/", and no argument
+// may contain a "." or ".." segment. The caller does not send a request
+// that fails this check.
+func (e *Endpoint) Check(args ...string) error {
+	rest := e.Template
+	for _, a := range args {
+		i := strings.IndexByte(rest, '{')
+		j := strings.IndexByte(rest, '}')
+		if i < 0 || j < i {
+			break
+		}
+		placeholder := rest[i+1 : j]
+		rest = rest[j+1:]
+		if !e.multiSegment(placeholder) && (a == "" || strings.Contains(a, "/")) {
+			return fmt.Errorf("the %s for the path %s contains a \"/\" or is empty", placeholder, e.Template)
+		}
+		for _, segment := range strings.Split(a, "/") {
+			if segment == "." || segment == ".." {
+				return fmt.Errorf("the %s for the path %s contains a \".\" or \"..\" segment", placeholder, e.Template)
+			}
+		}
+	}
+	return nil
+}
+
 // RedactedPath is Path for use with -redact-names: arguments that are names
 // chosen by users of the cluster are replaced by their hashes (see HashPath),
 // segment by segment. What stays readable is what the report also shows in
@@ -119,7 +166,7 @@ var (
 		e.Query = "standbyok=true&perfstandbyok=true&sealedcode=200&uninitcode=200"
 		return e
 	}()
-	epSealStatus    = reg(bao.OpGet, "sys/seal-status", ScopeCluster, "", "Seal type (Shamir or auto-unseal), key shares and threshold, storage type, build date.")
+	epSealStatus    = reg(bao.OpGet, "sys/seal-status", ScopeCluster, "", "Seal type (Shamir or auto-unseal), key shares and threshold, storage type, build date (commit date on newer releases).")
 	epLookupSelf    = reg(bao.OpGet, "auth/token/lookup-self", ScopeCluster, "", "Validates the discovery token before anything else is read. Only the policies, type, TTL and namespace of the token are kept; the token ID and accessor in the response are discarded.")
 	epLeader        = reg(bao.OpGet, "sys/leader", ScopeCluster, "", "Whether HA is enabled and which node is active.")
 	epHAStatus      = reg(bao.OpGet, "sys/ha-status", ScopeCluster, "", "Cluster node list with versions.")
@@ -204,8 +251,8 @@ var (
 	epKV1List = reg(bao.OpList, "{mount}/{path}", ScopeSecretsMount, "kv (version 1)", "Key names in one folder. KV version 1 secrets are listed, never read.")
 
 	epKV2Config   = reg(bao.OpGet, "{mount}/config", ScopeSecretsMount, "kv (version 2)", "Mount settings: max_versions, cas_required, delete_version_after.")
-	epKV2Detailed = reg(bao.OpList, "{mount}/detailed-metadata/{path}", ScopeSecretsMount, "kv (version 2)", "Key names in one folder together with their metadata, in a single request (OpenBao-specific). Used when permitted to keep the request count low.")
-	epKV2List     = reg(bao.OpList, "{mount}/metadata/{path}", ScopeSecretsMount, "kv (version 2)", "Key names in one folder. Fallback when detailed-metadata is not available.")
+	epKV2Detailed = reg(bao.OpList, "{mount}/detailed-metadata/{path}", ScopeSecretsMount, "kv (version 2)", "Key names in one folder together with their metadata, in a single request (OpenBao-specific). Used only on OpenBao 2.3 or later, where it keeps the request count low; never requested on older or unrecognised versions.")
+	epKV2List     = reg(bao.OpList, "{mount}/metadata/{path}", ScopeSecretsMount, "kv (version 2)", "Key names in one folder. Used on OpenBao before 2.3 and on unrecognised versions, when detailed-metadata is refused, and to confirm that a mount is empty.")
 	epKV2Metadata = reg(bao.OpGet, "{mount}/metadata/{path}", ScopeSecretsMount, "kv (version 2)", "Metadata of one secret: version numbers, timestamps, deletion state, and whether custom metadata is present (its keys and values are not stored). The data/ endpoint, which returns secret values, is never called.")
 
 	epPKIIssuers    = reg(bao.OpList, "{mount}/issuers", ScopeSecretsMount, "pki", "Issuer IDs and names.")
@@ -224,7 +271,7 @@ var (
 	epTransitConfig  = reg(bao.OpGet, "{mount}/config/keys", ScopeSecretsMount, "transit", "Mount-level transit settings.")
 
 	epDBConnList    = reg(bao.OpList, "{mount}/config", ScopeSecretsMount, "database", "Database connection names.")
-	epDBConnRead    = reg(bao.OpGet, "{mount}/config/{name}", ScopeSecretsMount, "database", "One connection: plugin name, allowed roles and connection URL. The server omits the separate password field, but it returns the connection URL as configured, so the tool stores the URL only when it uses the {{password}} template or provably contains no credential; otherwise the value is withheld.")
+	epDBConnRead    = reg(bao.OpGet, "{mount}/config/{name}", ScopeSecretsMount, "database", "One connection: plugin name, allowed roles and connection URL. The server omits the separate password field. It masks the password of a URL-form connection string, but returns other forms (such as a MySQL data source name or a key=value string) as configured, so the tool stores the value only when it uses the {{password}} template or provably contains no credential; otherwise the value is withheld.")
 	epDBRoleList    = reg(bao.OpList, "{mount}/roles", ScopeSecretsMount, "database", "Dynamic role names.")
 	epDBRoleRead    = reg(bao.OpGet, "{mount}/roles/{name}", ScopeSecretsMount, "database", "One dynamic role definition. The creds/ endpoint, which generates credentials, is never called.")
 	epDBStaticList  = reg(bao.OpList, "{mount}/static-roles", ScopeSecretsMount, "database", "Static role names.")

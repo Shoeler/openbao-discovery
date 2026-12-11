@@ -2,6 +2,8 @@ package discovery
 
 import (
 	"context"
+	"fmt"
+	"sort"
 	"strings"
 
 	"openbao-discovery/internal/bao"
@@ -34,14 +36,26 @@ func (r *run) discoverNamespaces(ctx context.Context) []*Namespace {
 				r.unavailable[parent.Path] = "the server answered the first request to this namespace with: " + r.reasonFor(err)
 				continue
 			}
-			if ctx.Err() == nil {
-				s.fail(s.shown(epNamespaces, nil), err)
+			if status := bao.StatusOf(err); (status == 404 || status == 405) && !bao.IsAbsent(err) {
+				// OpenBao before 2.3 has no namespaces and answers
+				// "unsupported path". That is a property of the release,
+				// not something that could not be read: the collector is
+				// OK and the report says why there is only one namespace.
+				r.rep.Cluster.NamespacesUnsupported = true
+				s.entry().Notes = append(s.entry().Notes, "namespaces are not supported by this server version (sys/namespaces answered HTTP "+fmt.Sprint(status)+"); only the start namespace exists")
+				continue
 			}
+			s.fail(s.shown(epNamespaces, nil), err)
 			continue
 		}
-		for _, key := range lr.Keys {
+		// The server does not return namespaces in a fixed order. Sorting
+		// makes the walk, and the set that a cap leaves out, the same on
+		// every run.
+		keys := append([]string{}, lr.Keys...)
+		sort.Strings(keys)
+		for _, key := range keys {
 			if len(all) >= r.opts.MaxList {
-				s.note("more namespaces exist than -max-list allows; the remaining namespaces were not visited")
+				s.limit(fmt.Sprintf("more namespaces exist than -max-list (%d) allows; the walk stopped and the remaining namespaces, which sort after %q, were not visited", r.opts.MaxList, all[len(all)-1].Path))
 				return all
 			}
 			child := &Namespace{Path: strings.Trim(parent.Path+"/"+strings.Trim(key, "/"), "/")}
@@ -57,7 +71,22 @@ func (r *run) discoverNamespaces(ctx context.Context) []*Namespace {
 // collectExternalKeys counts OpenBao external key configurations. Only the
 // names are listed and only the count is kept.
 func (r *run) collectExternalKeys(ctx context.Context, ns *Namespace) {
-	if lr := r.scope("external_keys", ns.Path, "").list(ctx, epExternalKeys); lr != nil {
+	// The API exists from OpenBao 2.7. On an older release there are no
+	// external key configurations, which is not a coverage gap, and the
+	// path is not requested at all: the decision comes from the version the
+	// cluster reports, never from probing. On a version the tool cannot
+	// place, the request is not sent either, and a note says so.
+	s := r.scope("external_keys", ns.Path, "")
+	if !r.gate.atLeast(2, 7) {
+		e := s.entry()
+		if r.gate.known {
+			e.Notes = append(e.Notes, "not applicable: external keys exist from OpenBao 2.7, so no request was sent")
+		} else {
+			e.Notes = append(e.Notes, "not requested: the server version could not be determined, and external keys only exist from OpenBao 2.7; check sys/external-keys/configs by hand if the server is 2.7 or later")
+		}
+		return
+	}
+	if lr := s.optionalList(ctx, epExternalKeys); lr != nil {
 		ns.ExternalKeyConfigs = len(lr.Keys)
 	}
 }

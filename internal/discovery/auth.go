@@ -13,9 +13,6 @@ var tokenSettings = []string{
 // mount. Unknown types are recorded with their mount information only; the
 // tool does not guess at paths of plugins it does not know.
 func (r *run) collectAuthMount(ctx context.Context, ns *Namespace, m *Mount) {
-	if ctx.Err() != nil {
-		return
-	}
 	kind := baseType(m.Type)
 	s := r.scope("auth."+kind, ns.Path, m.Path)
 	d := &Detail{Collector: kind, Config: map[string]any{}, Collections: map[string]*Collection{}}
@@ -24,7 +21,7 @@ func (r *run) collectAuthMount(ctx context.Context, ns *Namespace, m *Mount) {
 	// config reads the mount's configuration endpoint, if it is set.
 	config := func(ep *Endpoint) {
 		if c := s.get(ctx, ep, m.Path); c != nil {
-			d.Config["config"] = SanitizeMap(c)
+			d.Config["config"] = r.config(c)
 		}
 	}
 	// put stores a collection unless its LIST failed.

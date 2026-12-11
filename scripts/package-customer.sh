@@ -186,8 +186,27 @@ step "Verifying the bundle in isolation (vet, test, build)"
   [ -z "$UNFORMATTED" ] || fail "gofmt reports unformatted files: $UNFORMATTED"
   go vet ./...
   go test ./...
-  make build >/dev/null
+  make build >/dev/null 2>&1
   ./bin/bao-discovery -version
+  # The customer redirects "make policy" and "make static-policy" into a
+  # file and loads that file as a policy. The output must therefore be the
+  # policy and nothing else: no build command, no "[OK]" line. The check
+  # runs make without -s on purpose, exactly as the README tells the
+  # customer to, and accepts only comment lines and path stanzas.
+  for target in static-policy paths; do
+    make "$target" > "policy-check.out" 2> /dev/null || fail "make $target failed in the staged bundle"
+    if grep -n -E '^(go build|\[OK\]|make)' policy-check.out >/dev/null; then
+      fail "make $target writes build output to standard output; a redirected file would not be usable"
+    fi
+    if [ "$target" = "static-policy" ]; then
+      BAD="$(grep -v -E '^[[:space:]]*(#.*)?$|^path "[^"]+" \{$|^  capabilities = \[("(read|list|sudo)"(, )?)+\]$|^\}$' policy-check.out || true)"
+      [ -z "$BAD" ] || fail "make static-policy printed lines that are not policy text: $BAD"
+      STANZAS="$(grep -c '^path "' policy-check.out)"
+      [ "$STANZAS" -ge 30 ] || fail "make static-policy printed only $STANZAS path stanzas"
+      cmp -s policy-check.out policies/bao-discovery.hcl || fail "make static-policy output differs from policies/bao-discovery.hcl"
+    fi
+  done
+  rm -f policy-check.out
   make clean >/dev/null
 )
 ok "Bundle vets, tests, and builds on its own"

@@ -78,13 +78,13 @@ var sudoNeeded = map[string]bool{
 }
 
 func TestGenerate(t *testing.T) {
-	root, err := Generate(nil)
+	root, _, err := Generate(nil)
 	if err != nil || root != Discovery {
 		t.Errorf("without namespaces the policy must be returned unchanged (err=%v)", err)
 	}
-	out, err := Generate([]string{" team-a/ ", "team-a/child", ""})
-	if err != nil {
-		t.Fatal(err)
+	out, skipped, err := Generate([]string{" team-a/ ", "team-a/child", ""})
+	if err != nil || len(skipped) != 0 {
+		t.Fatal(err, skipped)
 	}
 	for _, want := range []string{
 		`path "team-a/sys/mounts" {`,
@@ -107,7 +107,39 @@ func TestGenerate(t *testing.T) {
 	if perNamespace < 20 || strings.Count(out, `path "team-a/`) != 2*perNamespace {
 		t.Errorf("unexpected number of generated stanzas: %d", perNamespace)
 	}
-	if _, err := Generate([]string{`bad"name`}); err == nil {
-		t.Errorf("a namespace with a quote must be rejected")
+	// An unsafe name is skipped and reported; it never aborts the
+	// generation, and the remaining namespaces are still covered.
+	out, skipped, err = Generate([]string{`bad"name`, "plus/+/x", "star*", "ok", "..", "a/./b", "sp ace", "dollar${x}"})
+	if err != nil || len(skipped) != 7 || !strings.Contains(out, `path "ok/sys/mounts" {`) {
+		t.Errorf("unsafe namespaces must be skipped, not fatal: skipped=%q err=%v", skipped, err)
+	}
+	for _, bad := range []string{`bad"name`, `path "plus/`, `star*`, `path "../`, "sp ace", "dollar"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("unsafe namespace text %q reached the policy", bad)
+		}
+	}
+	// Names that start with ".", "_" or "-" are accepted by OpenBao and are
+	// harmless inside a quoted path, so they are covered.
+	out, skipped, err = Generate([]string{"_ops", "-edge", ".hidden", "team/_sub"})
+	if err != nil || len(skipped) != 0 {
+		t.Fatalf("leading punctuation must be accepted: skipped=%q err=%v", skipped, err)
+	}
+	for _, want := range []string{`path "_ops/sys/mounts" {`, `path "-edge/sys/auth" {`, `path ".hidden/sys/mounts" {`, `path "team/_sub/sys/mounts" {`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("generated policy is missing %s", want)
+		}
+	}
+}
+
+func TestSafePath(t *testing.T) {
+	for _, ok := range []string{"a", "team-a/child", "_ops", "-edge", ".hidden", "a.b/c_d/e-f", "auth/kubernetes"} {
+		if !SafePath(ok) {
+			t.Errorf("SafePath(%q) = false", ok)
+		}
+	}
+	for _, bad := range []string{"", "/", "a/", "/a", "a//b", "+", "a/+/b", "a*", `a"b`, "a b", "a\tb", "a\\b", "${x}", "%{x}", ".", "..", "a/../b", "a\nb", "caf\u00e9"} {
+		if SafePath(bad) {
+			t.Errorf("SafePath(%q) = true", bad)
+		}
 	}
 }

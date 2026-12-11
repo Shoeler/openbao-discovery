@@ -20,7 +20,7 @@ func TestCheckAddress(t *testing.T) {
 		{name: "localhost name", addr: "http://localhost:8200"},
 		{name: "localhost upper case", addr: "http://LOCALHOST:8200"},
 		{name: "localhost trailing dot", addr: "http://localhost.:8200"},
-		{name: "localhost subdomain", addr: "https://bao.localhost:8200"},
+		{name: "localhost subdomain needs a lookup", addr: "https://bao.localhost:8200", wantErr: true, wantNotLoopback: true},
 		{name: "ipv6 loopback", addr: "http://[::1]:8200"},
 		{name: "no port", addr: "http://127.0.0.1"},
 		{name: "surrounding whitespace", addr: "  http://127.0.0.1:8200\n"},
@@ -56,7 +56,7 @@ func TestCheckAddress(t *testing.T) {
 func TestIsLoopbackHost(t *testing.T) {
 	for host, want := range map[string]bool{
 		"localhost":       true,
-		"a.b.localhost":   true,
+		"a.b.localhost":   false, // would need the resolver to be trusted
 		"127.0.0.1":       true,
 		"::1":             true,
 		"::1%lo0":         true,

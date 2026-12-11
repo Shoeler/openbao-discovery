@@ -1,11 +1,15 @@
 package discovery
 
-import "openbao-discovery/internal/bao"
+import (
+	"encoding/json"
+
+	"openbao-discovery/internal/bao"
+)
 
 // SchemaVersion identifies the layout of report.json. It changes whenever a
 // field is renamed, removed, or changes meaning; adding fields does not
 // change it. docs/REPORT_FORMAT.md describes the schema.
-const SchemaVersion = "1.1"
+const SchemaVersion = "1.3"
 
 // Status labels used in the coverage section. They are plain text so that a
 // report never depends on colour to convey state.
@@ -39,6 +43,10 @@ type Report struct {
 	Findings        []Finding    `json:"findings"`
 	Summary         Summary      `json:"summary"`
 	Coverage        Coverage     `json:"coverage"`
+
+	// cov is a lookup over Coverage.Collectors, built by Analyze and
+	// Summarize. It is not part of the report.
+	cov *coverageIndex
 }
 
 // ToolInfo identifies the program that wrote the report.
@@ -97,6 +105,14 @@ type Options struct {
 	Skip []string `json:"skip"`
 	// TLSSkipVerify records that certificate verification was disabled.
 	TLSSkipVerify bool `json:"tls_skip_verify"`
+	// MaxDuration is the -max-duration of the run as text ("2s"), or "".
+	MaxDuration string `json:"max_duration,omitempty"`
+	// TLSSkipVerifySource says what disabled it: the flag or the name of
+	// the environment variable.
+	TLSSkipVerifySource string `json:"tls_skip_verify_source,omitempty"`
+	// Proxy is the host of the HTTP proxy the requests were sent through
+	// (only with -use-env-proxy), or empty when they were sent directly.
+	Proxy string `json:"proxy,omitempty"`
 }
 
 // Cluster holds cluster-wide facts. The map-valued fields are the server
@@ -132,13 +148,28 @@ type Cluster struct {
 	// Replication is a fixed note: OpenBao has no replication subsystem.
 	Replication string `json:"replication"`
 
-	AuditDevices        []AuditDevice    `json:"audit_devices"`
-	AuditRequestHeaders map[string]any   `json:"audit_request_headers,omitempty"`
-	Plugins             []Plugin         `json:"plugins"`
-	RateLimitQuotas     []map[string]any `json:"rate_limit_quotas"`
-	QuotaConfig         map[string]any   `json:"quota_config,omitempty"`
-	CORS                map[string]any   `json:"cors,omitempty"`
-	UIHeaderNames       []string         `json:"ui_header_names"`
+	AuditDevices        []AuditDevice  `json:"audit_devices"`
+	AuditRequestHeaders map[string]any `json:"audit_request_headers,omitempty"`
+	Plugins             []Plugin       `json:"plugins"`
+	// NamespacesUnsupported is true when the server has no namespace
+	// support (OpenBao before 2.3).
+	NamespacesUnsupported bool `json:"namespaces_unsupported,omitempty"`
+	// VersionNote is set when the server version is outside the range the
+	// tool was tested against, or could not be understood.
+	VersionNote string `json:"version_note,omitempty"`
+	// VersionsReported lists the distinct version strings when the health
+	// check, the seal status and the nodes of sys/ha-status do not agree
+	// (a rolling upgrade). Version-dependent behaviour then follows the
+	// oldest of them.
+	VersionsReported []string         `json:"versions_reported,omitempty"`
+	RateLimitQuotas  []map[string]any `json:"rate_limit_quotas"`
+	// RateLimitQuotaCount is the number of quotas the server listed. It is
+	// larger than len(RateLimitQuotas) when -max-detail-reads stopped the
+	// reading of the individual definitions.
+	RateLimitQuotaCount int            `json:"rate_limit_quota_count"`
+	QuotaConfig         map[string]any `json:"quota_config,omitempty"`
+	CORS                map[string]any `json:"cors,omitempty"`
+	UIHeaderNames       []string       `json:"ui_header_names"`
 }
 
 // AuditDevice describes one enabled audit device.
@@ -175,6 +206,9 @@ type Namespace struct {
 	// Unavailable is set when the namespace could not be collected because
 	// it is locked, sealed or being deleted. It holds the reason.
 	Unavailable string `json:"unavailable,omitempty"`
+	// NotReached is set when the run stopped (interrupt or -max-duration)
+	// before any request was sent to this namespace.
+	NotReached bool `json:"not_reached,omitempty"`
 
 	SecretMounts []*Mount `json:"secret_mounts"`
 	AuthMounts   []*Mount `json:"auth_mounts"`
@@ -185,6 +219,26 @@ type Namespace struct {
 	Leases           Leases   `json:"leases"`
 	// ExternalKeyConfigs counts OpenBao external key configurations.
 	ExternalKeyConfigs int `json:"external_key_config_count"`
+}
+
+// MarshalJSON writes a namespace that was not collected (unavailable, or
+// not reached before the run stopped) with its path, its listing
+// information and the reason only. Its mounts, policies, identity and lease
+// figures are unknown, and a zero or an empty list in the report would read
+// as "none exist". A reader of report.json must treat the absent fields as
+// "not collected".
+func (n Namespace) MarshalJSON() ([]byte, error) {
+	if n.Unavailable != "" || n.NotReached {
+		return json.Marshal(struct {
+			Path         string         `json:"path"`
+			Info         map[string]any `json:"info,omitempty"`
+			Unavailable  string         `json:"unavailable,omitempty"`
+			NotReached   bool           `json:"not_reached,omitempty"`
+			NotCollected bool           `json:"not_collected"`
+		}{n.Path, n.Info, n.Unavailable, n.NotReached, true})
+	}
+	type plain Namespace // without the method, to avoid recursion
+	return json.Marshal(plain(n))
 }
 
 // Mount describes one secrets or auth mount.
@@ -260,11 +314,20 @@ type KVStats struct {
 	TopLevel map[string]int `json:"top_level_prefix_counts"`
 
 	// The fields below are only populated for KV version 2.
-	TotalVersions             int `json:"total_versions"`
-	MaxVersionsOnOneSecret    int `json:"max_versions_on_one_secret"`
-	HighestVersionNumber      int `json:"highest_version_number"`
-	SecretsWithHistory        int `json:"secrets_with_more_than_one_version"`
-	DeletedVersions           int `json:"soft_deleted_versions"`
+	TotalVersions          int `json:"total_versions"`
+	MaxVersionsOnOneSecret int `json:"max_versions_on_one_secret"`
+	HighestVersionNumber   int `json:"highest_version_number"`
+	SecretsWithHistory     int `json:"secrets_with_more_than_one_version"`
+	// DeletedVersions counts versions whose deletion time has passed.
+	DeletedVersions int `json:"soft_deleted_versions"`
+	// ScheduledDeletionVersions counts live versions that carry a deletion
+	// time in the future. OpenBao stamps every new version in this way when
+	// delete_version_after is set on the mount or the secret; such a version
+	// is still readable and is not deleted yet.
+	ScheduledDeletionVersions int `json:"versions_scheduled_for_deletion"`
+	// UnparsedDeletionTimes counts versions whose deletion time could not
+	// be understood. They are counted neither as deleted nor as scheduled.
+	UnparsedDeletionTimes     int `json:"versions_with_unparsed_deletion_time,omitempty"`
 	DestroyedVersions         int `json:"destroyed_versions"`
 	SecretsCurrentlyDeleted   int `json:"secrets_with_current_version_deleted"`
 	SecretsWithCustomMetadata int `json:"secrets_with_custom_metadata"`
@@ -382,6 +445,9 @@ type Leases struct {
 	Truncated bool `json:"truncated"`
 	// Requests is the number of LIST requests spent.
 	Requests int `json:"list_requests"`
+	// BudgetReached is true when the walk stopped at -max-lease-requests
+	// (as opposed to a stopped run or a failed request).
+	BudgetReached bool `json:"budget_reached,omitempty"`
 }
 
 // Finding is one rule-based observation about migrating to Vault Enterprise.
@@ -401,7 +467,12 @@ type Finding struct {
 // Summary is the migration complexity summary: plain counts, deliberately
 // without a synthetic score.
 type Summary struct {
-	Inventory          map[string]int    `json:"inventory"`
+	Inventory map[string]int `json:"inventory"`
+	// InventoryStatus says, per inventory item, how far the number can be
+	// trusted: OK (complete), PARTIAL (a lower bound, because a collector
+	// that feeds it was cut short or failed in places) or NOT COLLECTED
+	// (nothing that feeds it could be read, so the number is not a count).
+	InventoryStatus    map[string]string `json:"inventory_status"`
 	SecretMountsByType map[string]int    `json:"secret_mounts_by_type"`
 	AuthMountsByType   map[string]int    `json:"auth_mounts_by_type"`
 	FindingsBySeverity map[string]int    `json:"findings_by_severity"`
@@ -439,4 +510,23 @@ type CoverageEntry struct {
 	// Reasons lists the distinct failure reasons with the path of the first
 	// request that produced each.
 	Reasons []string `json:"reasons,omitempty"`
+	// Notes are remarks that do not affect the status, for example that a
+	// feature does not exist in this server version.
+	Notes []string `json:"notes,omitempty"`
+	// Limits lists the caps (-max-list, -max-detail-reads and so on) that
+	// cut this collector short although no request failed. A collector with
+	// a limit is PARTIAL and its counts are lower bounds.
+	Limits []string `json:"limits,omitempty"`
+
+	// gaps counts things that were not collected without a request having
+	// been sent (a skipped area, an unavailable namespace, a stopped run).
+	// It decides the status together with Failed, but is not a request.
+	gaps int
+	// detailLimits counts the entries of Limits that only capped how many
+	// listed objects were read individually (-max-detail-reads). Such a
+	// limit leaves the counts of the collector exact.
+	detailLimits int
+	// noCount is set when the entry delivered configuration but none of the
+	// numbers it normally produces (a KV mount with -skip kv).
+	noCount bool
 }

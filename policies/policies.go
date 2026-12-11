@@ -25,9 +25,33 @@ const (
 // pathLine matches the opening line of a policy path stanza.
 var pathLine = regexp.MustCompile(`(?m)^path "([^"]+)"`)
 
-// validNamespace restricts namespace paths to characters that cannot break
-// out of the quoted policy path.
-var validNamespace = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.\-]*(/[A-Za-z0-9][A-Za-z0-9_.\-]*)*$`)
+// safePath is the one definition of which namespace and mount paths may be
+// written into a generated policy; see SafePath.
+var safePath = regexp.MustCompile(`^[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*$`)
+
+// SafePath reports whether a namespace or mount path can be written into a
+// quoted policy path without changing the meaning of the policy. Letters,
+// digits, "_", "." and "-" are allowed in any position of a segment, so a
+// name such as "_ops", "-edge" or ".hidden" is fine: inside a quoted HCL
+// string none of these characters is special. What is refused is everything
+// that could act as policy syntax or break out of the string: "+" and "*"
+// (wildcards), quotes, backslashes, "$" and "%" (template introducers),
+// white space and control characters. The segments "." and ".." are refused
+// as well; no real namespace or mount has such a name.
+//
+// It is the only validator for generated policies, used for namespaces and
+// for mounts alike, so the two cannot disagree.
+func SafePath(path string) bool {
+	if !safePath.MatchString(path) {
+		return false
+	}
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
 
 // Generate returns the static discovery policy, followed by one copy of its
 // per-namespace section (sys/ and identity/ paths) for every namespace
@@ -36,11 +60,15 @@ var validNamespace = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.\-]*(/[A-Za-z0-
 // Namespace names are always written out in full; wildcards are deliberately
 // not used for them. Rules for mounts are not part of this package: they are
 // generated from the real mount tables by "bao-discovery -generate-policy".
-func Generate(namespaces []string) (string, error) {
+//
+// A namespace whose path is not a SafePath is left out and returned in
+// skipped; it never aborts the generation, because one unusual name must
+// not cost the operator the policy for the whole cluster.
+func Generate(namespaces []string) (policy string, skipped []string, err error) {
 	begin := strings.Index(Discovery, beginMarker)
 	end := strings.Index(Discovery, endMarker)
 	if begin < 0 || end < begin {
-		return "", fmt.Errorf("the embedded policy is missing its section markers")
+		return "", nil, fmt.Errorf("the embedded policy is missing its section markers")
 	}
 	// Strip comment lines from the repeated copies; the explanations are in
 	// the first copy.
@@ -62,8 +90,9 @@ func Generate(namespaces []string) (string, error) {
 		if ns == "" {
 			continue
 		}
-		if !validNamespace.MatchString(ns) {
-			return "", fmt.Errorf("namespace %q contains characters that are not allowed in a generated policy", ns)
+		if !SafePath(ns) {
+			skipped = append(skipped, ns)
+			continue
 		}
 		fmt.Fprintf(&b, "\n# ---------------------------------------------------------------------------\n"+
 			"# Per-namespace paths for namespace %q (generated copy of the section above).\n"+
@@ -71,5 +100,5 @@ func Generate(namespaces []string) (string, error) {
 		b.WriteString(pathLine.ReplaceAllString(section, `path "`+ns+`/$1"`))
 		b.WriteString("\n")
 	}
-	return b.String(), nil
+	return b.String(), skipped, nil
 }

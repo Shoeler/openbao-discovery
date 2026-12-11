@@ -83,6 +83,8 @@ detect_container_runtime() {
     CONTAINER_RUNTIME="${KIND_EXPERIMENTAL_PROVIDER}"
     command -v "${CONTAINER_RUNTIME}" >/dev/null 2>&1 \
       || die "KIND_EXPERIMENTAL_PROVIDER is set to '${CONTAINER_RUNTIME}', but that command was not found in PATH."
+    "${CONTAINER_RUNTIME}" info >/dev/null 2>&1 \
+      || die "KIND_EXPERIMENTAL_PROVIDER is set to '${CONTAINER_RUNTIME}', but '${CONTAINER_RUNTIME} info' does not answer. Start the container runtime first."
     export KIND_EXPERIMENTAL_PROVIDER
     return 0
   fi
@@ -104,6 +106,67 @@ detect_container_runtime() {
   fi
 
   die "No working container runtime found. Install and start Docker (https://docs.docker.com/get-docker/) or podman (https://podman.io), then try again."
+}
+
+# require_go_version
+# Stops the script when the installed Go is older than MIN_GO_VERSION, the
+# version named in go.mod.
+MIN_GO_VERSION="1.24"
+require_go_version() {
+  local found major minor
+  found="$(go env GOVERSION 2>/dev/null || true)"   # for example "go1.24.3"
+  found="${found#go}"
+  major="${found%%.*}"
+  minor="${found#*.}"; minor="${minor%%[!0-9]*}"
+  case "${major}${minor}" in
+    ''|*[!0-9]*) warn "The Go version could not be determined ('go env GOVERSION' printed '${found}'). Go ${MIN_GO_VERSION} or newer is required."; return 0 ;;
+  esac
+  if [ "${major}" -lt 1 ] || { [ "${major}" -eq 1 ] && [ "${minor}" -lt "${MIN_GO_VERSION#*.}" ]; }; then
+    die "Go ${found} is too old: Go ${MIN_GO_VERSION} or newer is required to build the seeder and the discovery tool. Install a current Go from https://go.dev/dl/."
+  fi
+}
+
+# check_runtime_resources
+# Best-effort check of the memory and CPUs the container runtime can use
+# (for podman machine and Docker Desktop that is the virtual machine, not the
+# host). Too little does not stop the script, because the numbers cannot be
+# read on every setup; it prints a [WARN] so that a later "pod stays Pending"
+# has an explanation.
+MIN_RUNTIME_MEM_MIB=3072
+MIN_RUNTIME_CPUS=2
+check_runtime_resources() {
+  local mem_bytes="" cpus="" mem_mib
+  case "${CONTAINER_RUNTIME}" in
+    podman)
+      mem_bytes="$(podman info --format '{{.Host.MemTotal}}' 2>/dev/null || true)"
+      cpus="$(podman info --format '{{.Host.CPUs}}' 2>/dev/null || true)" ;;
+    docker)
+      mem_bytes="$(docker info --format '{{.MemTotal}}' 2>/dev/null || true)"
+      cpus="$(docker info --format '{{.NCPU}}' 2>/dev/null || true)" ;;
+  esac
+  case "${mem_bytes}" in ''|*[!0-9]*) mem_bytes="" ;; esac
+  case "${cpus}" in ''|*[!0-9]*) cpus="" ;; esac
+  if [ -z "${mem_bytes}" ] || [ -z "${cpus}" ]; then
+    info "The memory and CPU count of the container runtime could not be read; the lab needs about 4 GiB and 2 CPUs."
+    return 0
+  fi
+  mem_mib=$((mem_bytes / 1048576))
+  if [ "${mem_mib}" -lt "${MIN_RUNTIME_MEM_MIB}" ]; then
+    warn "The container runtime has ${mem_mib} MiB of memory; the lab needs about 4096 MiB. Pods may stay Pending or be killed. See 'Prerequisites' in docs/LAB.md for how to give the runtime more memory."
+  fi
+  if [ "${cpus}" -lt "${MIN_RUNTIME_CPUS}" ]; then
+    warn "The container runtime has ${cpus} CPU(s); the lab needs at least ${MIN_RUNTIME_CPUS}. Startup may time out."
+  fi
+  if [ "${mem_mib}" -ge "${MIN_RUNTIME_MEM_MIB}" ] && [ "${cpus}" -ge "${MIN_RUNTIME_CPUS}" ]; then
+    ok "Container runtime resources: ${mem_mib} MiB memory, ${cpus} CPUs."
+  fi
+}
+
+# node_host_port NODE
+# Prints the host port on which the node container publishes the OpenBao
+# NodePort (30820), as recorded by the container runtime.
+node_host_port() {
+  "${CONTAINER_RUNTIME}" port "$1" 30820/tcp 2>/dev/null | head -n 1 | sed 's/.*://'
 }
 
 # ---------------------------------------------------------------------------

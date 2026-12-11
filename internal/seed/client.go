@@ -27,7 +27,19 @@ func NewClient(addr, token string) *Client {
 	return &Client{
 		addr:  strings.TrimRight(strings.TrimSpace(addr), "/"),
 		token: strings.TrimSpace(token),
-		http:  &http.Client{Timeout: 60 * time.Second},
+		http: &http.Client{
+			Timeout: 60 * time.Second,
+			// The seeder writes test data, and CheckAddress has verified
+			// only the address it was given. Two things could take a
+			// request elsewhere after that check, and both are turned off:
+			// a proxy named by HTTP_PROXY or HTTPS_PROXY in the environment,
+			// and a redirect, which would send the root token and the write
+			// to whatever host the Location header names.
+			Transport: &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 4, IdleConnTimeout: 30 * time.Second},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -192,6 +204,12 @@ func (c *Client) do(method, path string, body any) (*Response, error) {
 		return nil, fmt.Errorf("%s %s: read response: %w", method, c.describe(path), err)
 	}
 
+	if httpResp.StatusCode >= 300 && httpResp.StatusCode <= 399 {
+		// Redirects are not followed (see NewClient), and a redirect is not
+		// a successful write: report it instead of treating it as done.
+		return nil, fmt.Errorf("%s %s: the server answered with a redirect (HTTP %d), which is not followed; use the address of the active node",
+			method, c.describe(path), httpResp.StatusCode)
+	}
 	if httpResp.StatusCode >= 400 {
 		apiErr := &APIError{Method: method, Path: c.describe(path), Status: httpResp.StatusCode}
 		var parsed struct {

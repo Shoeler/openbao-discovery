@@ -22,7 +22,21 @@ yourself, and inspect the output before you share anything.
 
 ## Requirements
 
-- Go 1.24 or newer, to build the tool. No other software is needed.
+- Go 1.24 or newer, to build the tool.
+- For the `make` targets used below: `make`, `bash`, and `sha256sum` or
+  `shasum` (for `make verify`). All of them are part of a standard Linux or
+  macOS installation. They are a convenience only: every target runs a
+  plain `go` or `bin/bao-discovery` command that you can also type yourself
+  (`make -n <target>` prints it).
+- To create the policy and the token in Step 1: the `bao` command-line
+  client. The `vault` client works the same way with the same arguments
+  (set `VAULT_ADDR` and `VAULT_TOKEN`), because both send the same API
+  requests.
+- An OpenBao cluster of version 2.0 to 2.7. These are the versions the tool
+  was tested against (2.0.3, 2.1.1, 2.2.2, 2.3.2, 2.4.4, 2.5.5, 2.6.6 and
+  2.7.3). On any other version the tool still runs, prints a `[WARN]` and
+  marks the report (finding `PLAT-006`); review such a report with extra
+  care.
 - Network access from the machine that runs the tool to the OpenBao API.
 - An OpenBao token with the read-only policy described below.
 - An address that answers requests directly: the active node, or a load
@@ -34,7 +48,14 @@ yourself, and inspect the output before you share anything.
 ## Quick start
 
 ```sh
-# 1. Confirm the files are the ones that were sent to you.
+# 0. Before unpacking: check the archive against the checksum file that was
+#    sent with it (ideally through a second channel). Run this in the
+#    directory that holds both files.
+shasum -a 256 -c bao-discovery-<version>.tar.gz.sha256     # macOS
+sha256sum -c bao-discovery-<version>.tar.gz.sha256         # Linux
+
+# 1. Confirm the files are the ones that were sent to you, and that no
+#    other file has been added.
 make verify
 
 # 2. Run the unit tests. They use in-process fake servers and need no cluster.
@@ -52,6 +73,14 @@ make run
 ```
 
 `make` on its own lists every target.
+
+`make verify` checks every file against `MANIFEST.sha256` and fails when it
+finds a file that is not listed there. The exceptions are the files this
+README tells you to create: `bin/` (build output), `bao-discovery-output/`
+(reports and request logs), policy files (`*.hcl`) in the top directory such
+as `bao-discovery-generated.hcl`, and `.DS_Store` files written by the macOS
+Finder. If you direct output elsewhere inside the bundle directory with
+`OUTPUT_DIR`, `make verify` reports those files.
 
 ## Step 1: Generate the policy and create the token
 
@@ -71,15 +100,20 @@ make policy > bao-discovery-generated.hcl
 ```
 
 This step sends only GET requests, and only to those three paths, once per
-namespace. They are listed in the `requests.log` whose location is printed.
+namespace. They are listed in a request log of their own,
+`./bao-discovery-output/<UTC timestamp>-policy/requests.log`; the exact path
+is printed on standard error when the step ends. The log contains mount and
+namespace paths, never values. To put it elsewhere, use
+`make policy OUTPUT_DIR=/some/path > bao-discovery-generated.hcl` (or the
+`-output-dir` flag when you run the binary directly).
 Nothing is written to the cluster.
 
 Review `bao-discovery-generated.hcl`. It consists of:
 
 - the static part, [policies/bao-discovery.hcl](policies/bao-discovery.hcl):
   cluster-wide paths and the `sys/` and `identity/` paths, repeated for each
-  namespace. Every block is commented. It grants only `read`, `list`, and, on
-  six root-protected paths, `sudo` (which OpenBao requires to read those
+  namespace. Every block is commented. It grants only `read`, `list`, and, in
+  seven stanzas for root-protected paths, `sudo` (which OpenBao requires to read those
   paths; it does not permit writes);
 - exact rules for every mount, by mount type. For example a KV version 2
   mount gets `<mount>/config`, `<mount>/metadata/*` and
@@ -110,9 +144,11 @@ Things to know:
   policy.
 - If you prefer not to use an administrator's token for this step, you can
   write the per-mount rules by hand. `make static-policy` prints the static
-  part, and a run with only the static part works but reports the contents
-  of every mount as `NOT COLLECTED`. Do not add wildcard rules for mount
-  names.
+  part. A run with only the static part works, but it reports the contents
+  of every mount in the namespace the token belongs to as `NOT COLLECTED`,
+  and every child namespace as `NOT COLLECTED` altogether, because the
+  static part has no rules for paths inside child namespaces. Do not add
+  wildcard rules for mount names.
 
 Anything the token is not allowed to read is not an error. It appears in the
 report as `NOT COLLECTED` with the reason, and the run continues.
@@ -151,8 +187,9 @@ Options you may want:
 | `-redact-names` | off | Replace names of secret paths, roles, users, groups, and keys with truncated SHA-256 hashes, in the report and in `requests.log`. |
 | `-include-policy-bodies=false` | on | Leave the text of ACL policies out of the report. Policy text is free text written by your administrators; review it if you keep it. |
 | `-kv-detail=paths` | `summary` | Also record every KV secret path. Values are never read in either mode. |
-| `-skip` | none | Skip areas: `kv`, `leases`, `identity`, `policies`, `auth`, `secrets`, `host-info`. |
-| `-output-dir` | `./bao-discovery-output/<UTC timestamp>/` | Where to write the output. An existing directory must be private (`chmod 700`); the tool refuses a directory that other users can access. |
+| `-skip` | none | Skip areas: `kv`, `leases`, `identity`, `policies`, `auth`, `secrets`, `host-info`. A skipped area is shown as `NOT COLLECTED` in the report, never as zero. |
+| `-use-env-proxy` | off | Send requests through the proxy named by `HTTP_PROXY` or `HTTPS_PROXY`. Without this flag those variables are ignored and the tool connects directly, so that the token cannot reach a proxy unnoticed. With it, the tool prints a `[WARN]` naming the proxy and records it in the report. |
+| `-output-dir` | `./bao-discovery-output/<UTC timestamp>/` | Where to write the output. An existing directory must be private (`chmod 700`) and yours; the tool refuses a directory that other users can access, never writes through a symbolic link, and refuses the default location when `./bao-discovery-output` is writable by others. On Windows, where these checks cannot be made in the same way, choose a directory inside your own profile. |
 | `-generate-policy` | off | Print the policy for the discovery token and exit (Step 1). |
 | `-print-policy` | off | Print the static part of the policy and exit, without contacting the cluster. |
 
@@ -167,10 +204,15 @@ make run ARGS="-redact-names -rate-limit 5"
 ### Load on the cluster
 
 The tool sends one request at a time, at no more than 20 requests per second by
-default. A large KV store is the main driver of run time, because every secret
-needs one metadata read. Lists and per-mount work are capped (`-max-list`,
-`-max-detail-reads`, `-max-kv-secrets`, `-max-lease-requests`); when a cap is
-reached the report says so. You can interrupt the run with Ctrl-C at any time
+default. A large KV store is the main driver of run time. On OpenBao 2.3 and
+later a KV version 2 mount costs one request per folder; on OpenBao 2.0 to
+2.2 it costs one request per folder plus one metadata read per secret, so
+plan for roughly one request per secret there (100,000 secrets take about
+85 minutes at the default rate). Lists and per-mount work are capped
+(`-max-list`, which also caps the number of namespaces visited,
+`-max-detail-reads`, `-max-kv-secrets`, `-max-lease-requests`). A cap is
+never silent: the affected collector is reported as `PARTIAL`, and its
+numbers appear as "at least N". You can interrupt the run with Ctrl-C at any time
 and a partial report is written.
 
 ### Exit codes
@@ -181,6 +223,12 @@ and a partial report is written.
 | 1 | Fatal problem: the server could not be reached, is sealed, or rejected the token; the output could not be written; or an existing output directory is accessible to other users. |
 | 2 | Invalid command-line usage or configuration. |
 | 3 | The run was interrupted or reached `-max-duration`. A partial report was written and is marked as incomplete. |
+
+These are the exit codes of `bin/bao-discovery`. `make run` does not pass
+them on: when the tool exits with 1 or 3, `make` prints
+`make: *** [run] Error 1` (or `Error 3`) and itself exits with 2. Read the
+number in that line, or run `bin/bao-discovery` directly when a script needs
+the code.
 
 ## Step 3: Review the output
 
@@ -243,6 +291,7 @@ make build-all     # writes bin/bao-discovery-<os>-<arch> for Linux, macOS, Wind
 |---|---|
 | `cmd/bao-discovery/` | The command-line entry point: flags, configuration, output. |
 | `internal/bao/` | The read-only API client. |
+| `internal/privatefile/` | Creation of the output directory and files: private to the current user, never through a symbolic link. |
 | `internal/discovery/` | The collectors (one file per area), redaction, the path catalogue, and the migration findings rules. |
 | `internal/report/` | Rendering of `report.json`, `report.md`, and the console summary. |
 | `policies/` | The static part of the least-privilege policy for the discovery token. The rules for your mounts are generated in Step 1. |
@@ -256,14 +305,20 @@ make build-all     # writes bin/bao-discovery-<os>-<arch> for Linux, macOS, Wind
 
 | Symptom | Likely cause and fix |
 |---|---|
-| `x509: certificate signed by unknown authority` | Set `BAO_CACERT` to the CA certificate file. Avoid `-tls-skip-verify` outside test systems. |
-| Exit code 1, permission denied on the first request | The token is invalid or expired, or `BAO_ADDR` points at the wrong cluster. |
+| `x509: certificate signed by unknown authority` | Set `BAO_CACERT` to the CA certificate file. Avoid `-tls-skip-verify` outside test systems. Note that `BAO_SKIP_VERIFY` or `VAULT_SKIP_VERIFY` set to a true value in the environment has the same effect as the flag; the tool prints a `[WARN]` line that names which of them disabled verification. |
+| Exit code 1, "the token was rejected" (the first request, an unauthenticated health check, succeeded; the token check that follows was refused) | The token is invalid or expired, or `BAO_ADDR` points at the wrong cluster. |
+| Exit code 1, "the first authenticated request, in namespace ..., was refused" | The namespace given with `-namespace` or `BAO_NAMESPACE` does not exist (check the spelling), or the token is not valid in that namespace. The server answers both cases in the same way. |
+| `[INFO] The environment names the proxy ...` | `HTTP_PROXY` or `HTTPS_PROXY` is set. The tool ignores it and connects directly. If the cluster can only be reached through that proxy, add `-use-env-proxy`. |
+| `output directory ... is accessible to other users`, or `... is a symbolic link` | The tool writes only into a private directory that belongs to you and never through a symbolic link. Choose a new directory with `-output-dir`, or fix the permissions as the message says. |
 | Many `NOT COLLECTED: permission denied` entries | The policy does not cover a namespace or a mount, usually because it was created after the policy was generated, or because only the static policy was used. Generate the policy again (Step 1). |
 | Gaps that mention `redirect to host ...` | The address points at a node that redirects, typically a standby node. Use the address of the active node or of a load balancer. |
-| `output directory ... is accessible to other users` | The directory given with `-output-dir` already exists and is not private. Run `chmod 700` on it or choose a new directory. |
 | A namespace is `NOT COLLECTED` as "API-locked" or "being deleted" | The tool does not query locked or tainted namespaces. Have a locked namespace unlocked if it is in scope, then run again. |
 | The run takes very long | A large KV store. Lower the work with `-max-kv-secrets`, or skip it with `-skip kv`, and tell your migration contact. |
 | `make verify` reports a mismatch | A file changed after the bundle was created. Ask for the bundle again. |
+| `make verify` reports files that are not listed in `MANIFEST.sha256` | A file was added to the bundle directory. Take it out if you know where it came from (for example output written with `OUTPUT_DIR` inside the bundle); otherwise ask for the bundle again. |
+| Exit code 1, "a start namespace ... was given, but this server runs OpenBao ..., which has no namespaces" | Namespaces exist from OpenBao 2.3. Leave out `-namespace` and unset `BAO_NAMESPACE` and `VAULT_NAMESPACE`. |
+| Exit code 1, "the start namespace ... cannot be used" | The namespace given with `-namespace` is locked, sealed or being deleted; the message names the server's answer. Have it unlocked, or start in another namespace. |
+| Exit code 1, "the request log could not be written" | The output directory became unwritable or the disk is full. The tool sends no request it cannot log, so it stopped. Free space or choose another `-output-dir`, then run again. |
 
 ## License
 

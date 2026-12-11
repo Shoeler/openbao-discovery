@@ -122,6 +122,10 @@ func (f *fakeBao) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case body == "403":
 		w.WriteHeader(403)
 		fmt.Fprint(w, `{"errors":["1 error occurred:\n\t* permission denied\n\n"]}`)
+	case body == "warn404":
+		// OpenBao 2.0 and 2.1 answer a KV path they do not have like this.
+		w.WriteHeader(404)
+		fmt.Fprint(w, `{"data":null,"warnings":["Invalid path for a versioned K/V secrets engine. See the KV docs for the correct path."]}`)
 	case body == "unsupported":
 		w.WriteHeader(404)
 		fmt.Fprint(w, `{"errors":["1 error occurred:\n\t* unsupported path\n\n"]}`)
@@ -179,7 +183,7 @@ func baseRoutes() map[string]string {
 
 		"|LIST transit/keys":          `{"data":{"keys":["lockedkey","open"]}}`,
 		"|GET transit/keys/lockedkey": `{"data":{"type":"aes256-gcm96","exportable":false,"derived":true,"convergent_encryption":true,"keys":{"1":1,"2":2},"min_decryption_version":1}}`,
-		"|GET transit/keys/open":      `{"data":{"type":"rsa-2048","exportable":true,"allow_plaintext_backup":true,"keys":{"1":{"public_key":"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----"}}}}`,
+		"|GET transit/keys/open":      `{"data":{"type":"xchacha20-poly1305","exportable":true,"allow_plaintext_backup":true,"keys":{"1":{"public_key":"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----"}}}}`,
 		"|LIST pki/issuers":           `{"data":{"keys":["iss1"]}}`,
 		"|GET pki/issuer/iss1":        `{"data":{"issuer_name":"root-2026","key_id":"key1","certificate":"-----BEGIN CERTIFICATE-----\nnot-a-real-cert\n-----END CERTIFICATE-----","usage":"issuing-certificates"}}`,
 		"|GET pki/config/acme":        `{"data":{"enabled":true,"eab_policy":"not-required"}}`,
@@ -293,10 +297,18 @@ func TestRunOnlySendsCataloguedGetRequests(t *testing.T) {
 	_, fake := runFake(t, baseRoutes(), defaultOptions())
 
 	var patterns []*regexp.Regexp
-	placeholder := regexp.MustCompile(`\\\{[a-z]+\\\}`)
+	placeholder := regexp.MustCompile(`\\\{([a-z]+)\\\}`)
 	for _, e := range Catalog {
-		re := "^" + e.Op + " " + placeholder.ReplaceAllString(regexp.QuoteMeta(e.Template), ".*") + "$"
-		patterns = append(patterns, regexp.MustCompile(re))
+		// A placeholder that stands for one path segment must match one
+		// segment only, so that a request with an extra segment (a role
+		// name "app1/secret-id", for example) does not pass as catalogued.
+		filled := placeholder.ReplaceAllStringFunc(regexp.QuoteMeta(e.Template), func(m string) string {
+			if e.multiSegment(placeholder.FindStringSubmatch(m)[1]) {
+				return ".*"
+			}
+			return "[^/]+"
+		})
+		patterns = append(patterns, regexp.MustCompile("^"+e.Op+" "+filled+"$"))
 	}
 	if len(fake.requests) < 80 {
 		t.Fatalf("expected a substantial number of requests, got %d", len(fake.requests))
@@ -442,7 +454,8 @@ func TestGracefulDegradationAndCoverage(t *testing.T) {
 	}
 	want := map[string]string{
 		"cluster.host_info@root":          StatusNotCollected,
-		"cluster.raft_configuration@root": StatusNotCollected,
+		"cluster.raft_configuration@root": StatusOK, // not applicable: the storage type is postgresql
+		"cluster.raft_autopilot@root":     StatusOK,
 		"auth.token@root":                 StatusNotCollected,
 		"policies.acl@team-a":             StatusNotCollected,
 		"secrets.kv-v2@root":              StatusPartial,
@@ -457,8 +470,25 @@ func TestGracefulDegradationAndCoverage(t *testing.T) {
 	if !strings.Contains(reasons["cluster.host_info@root"], "permission denied (HTTP 403)") {
 		t.Errorf("403 reason not recorded: %q", reasons["cluster.host_info@root"])
 	}
-	if !strings.Contains(reasons["cluster.raft_configuration@root"], "not supported") {
-		t.Errorf("unsupported reason not recorded: %q", reasons["cluster.raft_configuration@root"])
+	// Non-Raft storage: the two Raft paths are not requested, are no gap,
+	// and a note says why. PLAT-002 does not print a peer count of 0.
+	for _, e := range rep.Coverage.Collectors {
+		if strings.HasPrefix(e.Collector, "cluster.raft_") && (e.Requests != 0 || !strings.Contains(strings.Join(e.Notes, " "), "not applicable")) {
+			t.Errorf("%s on non-Raft storage: %+v", e.Collector, e)
+		}
+	}
+	if plat := findFinding(rep, "PLAT-002"); plat == nil || !strings.Contains(findingText(plat), "Raft peers: not applicable") {
+		t.Errorf("PLAT-002 must not print a Raft peer count for non-Raft storage: %s", findingText(plat))
+	}
+	// With Raft storage and an unsupported answer the gap is recorded.
+	raftRoutes := baseRoutes()
+	raftRoutes["|GET sys/seal-status"] = `{"type":"shamir","sealed":false,"storage_type":"raft"}`
+	raft, _ := runFake(t, raftRoutes, defaultOptions())
+	if e := coverageOf(raft, "cluster.raft_configuration", "root", ""); e == nil || e.Status != StatusNotCollected || !strings.Contains(strings.Join(e.Reasons, " "), "not supported") {
+		t.Errorf("unsupported reason not recorded on Raft storage: %+v", e)
+	}
+	if plat := findFinding(raft, "PLAT-002"); plat == nil || !strings.Contains(findingText(plat), "Raft peers: not collected") {
+		t.Errorf("PLAT-002 must say that the peers were not collected: %s", findingText(plat))
 	}
 	found := false
 	for _, line := range rep.Coverage.NotCollected {

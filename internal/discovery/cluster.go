@@ -32,6 +32,16 @@ func (r *run) preflight(ctx context.Context) error {
 	c.Version = str(health, "version")
 	c.ClusterName = str(health, "cluster_name")
 	c.ClusterID = str(health, "cluster_id")
+	r.versions = []string{c.Version}
+
+	// OpenBao has namespaces from version 2.3. An older server ignores the
+	// namespace header, so a run with -namespace would be answered from the
+	// only namespace there is and the report would be labelled with a
+	// namespace that does not exist.
+	if v := parseServerVersion(c.Version); r.opts.StartNamespace != "" && v.known && !v.atLeast(2, 3) {
+		return &FatalError{fmt.Errorf("a start namespace (%q) was given, but this server runs OpenBao %s, which has no namespaces (they exist from OpenBao 2.3). "+
+			"Remove -namespace, and unset BAO_NAMESPACE and VAULT_NAMESPACE if one of them is set", r.opts.StartNamespace, c.Version)}
+	}
 
 	// The token is checked in the namespace the run starts in, because a
 	// token created in a child namespace is not valid in the root namespace.
@@ -41,8 +51,27 @@ func (r *run) preflight(ctx context.Context) error {
 		if bao.StatusOf(err) == 0 {
 			return &FatalError{fmt.Errorf("cannot connect to %s: %w", r.rep.Target.Address, err)}
 		}
-		return &FatalError{fmt.Errorf("the token was rejected, or it may not read auth/token/lookup-self "+
-			"(allowed by the built-in \"default\" policy and by policies/bao-discovery.hcl): %w", err)}
+		// The server's answer is given in plain words (see reasonFor), not
+		// as the raw error text of the API.
+		answer := r.reasonFor(err)
+		if status := bao.StatusOf(err); r.opts.StartNamespace != "" && status == 404 {
+			return &FatalError{fmt.Errorf("the start namespace %q does not exist on this server (the server answered HTTP 404). "+
+				"Check -namespace, BAO_NAMESPACE and VAULT_NAMESPACE for typing errors", r.opts.StartNamespace)}
+		} else if r.opts.StartNamespace != "" && status != 403 {
+			// For example an API-locked or sealed namespace: the server
+			// says what is wrong, so that comes first.
+			return &FatalError{fmt.Errorf("the start namespace %q cannot be used: %s. Discovery needs a namespace that answers requests; "+
+				"choose another start namespace or have this one unlocked or unsealed", r.opts.StartNamespace, answer)}
+		}
+		if r.opts.StartNamespace != "" {
+			// A request to a namespace that does not exist is answered in
+			// the same way as a rejected token, so both causes are named.
+			return &FatalError{fmt.Errorf("the first authenticated request, in namespace %q, was refused (%s). Either that namespace does not exist "+
+				"(check -namespace and BAO_NAMESPACE for typing errors), or the token is not valid in it, or the token may not read auth/token/lookup-self "+
+				"(allowed by the built-in \"default\" policy and by policies/bao-discovery.hcl)", r.opts.StartNamespace, answer)}
+		}
+		return &FatalError{fmt.Errorf("the token was rejected, or it may not read its own properties at auth/token/lookup-self "+
+			"(allowed by the built-in \"default\" policy and by policies/bao-discovery.hcl). The server answered: %s", answer)}
 	}
 	// Only non-secret properties are copied. The response also contains the
 	// token ID and accessor, which are deliberately not touched.
@@ -86,26 +115,12 @@ func (r *run) collectCluster(ctx context.Context) {
 		if c.Version == "" {
 			c.Version = str(d, "version")
 		}
-	}
-	if d := r.scope("cluster.leader", "", "").get(ctx, epLeader); d != nil {
-		c.Leader = SanitizeMap(d)
-		c.HAEnabled = boolean(d, "ha_enabled")
-	}
-	if d := r.scope("cluster.ha_status", "", "").get(ctx, epHAStatus); d != nil {
-		c.HAStatus = SanitizeMap(d)
-		if nodes, ok := d["nodes"].([]any); ok {
-			c.NodeCount = len(nodes)
+		if v, present := d["version"]; present {
+			r.versions = append(r.versions, fmt.Sprint(v))
 		}
 	}
-	if d := r.scope("cluster.raft_configuration", "", "").get(ctx, epRaftConfig); d != nil {
-		c.RaftConfiguration = SanitizeMap(d)
-		if servers, ok := object(d, "config")["servers"].([]any); ok {
-			c.RaftPeers = len(servers)
-		}
-	}
-	if d := r.scope("cluster.raft_autopilot", "", "").get(ctx, epRaftAutopilot); d != nil {
-		c.RaftAutopilot = SanitizeMap(d)
-	}
+	// The configuration is read before the Raft endpoints, because it is
+	// the second source of the storage type.
 	if d := r.scope("cluster.sanitized_config", "", "").get(ctx, epSanitized); d != nil {
 		c.SanitizedConfig = SanitizeMap(d)
 		if c.StorageType == "" {
@@ -117,6 +132,48 @@ func (r *run) collectCluster(ctx context.Context) {
 			if first, ok := seals[0].(map[string]any); ok {
 				c.SealType = str(first, "type")
 			}
+		}
+	}
+	if d := r.scope("cluster.leader", "", "").get(ctx, epLeader); d != nil {
+		c.Leader = SanitizeMap(d)
+		c.HAEnabled = boolean(d, "ha_enabled")
+	}
+	if d := r.scope("cluster.ha_status", "", "").get(ctx, epHAStatus); d != nil {
+		c.HAStatus = SanitizeMap(d)
+		if nodes, ok := d["nodes"].([]any); ok {
+			c.NodeCount = len(nodes)
+			// During a rolling upgrade the nodes run different versions,
+			// and the node that answers the health check need not be the
+			// one that serves the requests. Every node's version counts.
+			for _, n := range nodes {
+				// A node entry without a version field says nothing
+				// about its version (older releases do not report it)
+				// and is left out; a field that is present but cannot
+				// be understood makes the whole answer unknown.
+				if node, ok := n.(map[string]any); ok && str(node, "version") != "" {
+					r.versions = append(r.versions, str(node, "version"))
+				}
+			}
+		}
+	}
+	r.decideVersion()
+	if c.StorageType != "" && c.StorageType != "raft" {
+		// The Raft endpoints only exist with integrated storage. Asking
+		// for them on another backend would always fail and show up as a
+		// coverage gap that is none.
+		for _, name := range []string{"cluster.raft_configuration", "cluster.raft_autopilot"} {
+			e := r.scope(name, "", "").entry()
+			e.Notes = append(e.Notes, fmt.Sprintf("not applicable: the storage type is %q, not raft, so no request was sent", c.StorageType))
+		}
+	} else {
+		if d := r.scope("cluster.raft_configuration", "", "").get(ctx, epRaftConfig); d != nil {
+			c.RaftConfiguration = SanitizeMap(d)
+			if servers, ok := object(d, "config")["servers"].([]any); ok {
+				c.RaftPeers = len(servers)
+			}
+		}
+		if d := r.scope("cluster.raft_autopilot", "", "").get(ctx, epRaftAutopilot); d != nil {
+			c.RaftAutopilot = SanitizeMap(d)
 		}
 	}
 	if r.skip["host-info"] {
@@ -206,8 +263,12 @@ func (r *run) collectAudit(ctx context.Context) {
 			})
 		}
 	}
-	if d := s.get(ctx, epAuditHeaders); d != nil {
-		c.AuditRequestHeaders = SanitizeMap(object(d, "headers"))
+	// The audited headers have their own coverage entry: when the device
+	// list is forbidden but the headers are readable (or the reverse), a
+	// shared entry would be PARTIAL and hide that one of the two is missing
+	// entirely.
+	if d := r.scope("cluster.audit_request_headers", "", "").get(ctx, epAuditHeaders); d != nil {
+		c.AuditRequestHeaders = auditedHeaders(object(d, "headers"))
 	}
 }
 
@@ -245,19 +306,24 @@ func (r *run) collectPlugins(ctx context.Context) {
 func (r *run) collectQuotas(ctx context.Context) {
 	s := r.scope("cluster.rate_limit_quotas", "", "")
 	c := &r.rep.Cluster
-	if d := s.get(ctx, epQuotaConfig); d != nil {
+	// Separate entry for the same reason as in collectAudit.
+	if d := r.scope("cluster.rate_limit_quota_config", "", "").get(ctx, epQuotaConfig); d != nil {
 		c.QuotaConfig = SanitizeMap(d)
 	}
 	lr := s.list(ctx, epQuotaList)
 	if lr == nil {
 		return
 	}
+	c.RateLimitQuotaCount = len(lr.Keys)
 	for i, name := range lr.Keys {
 		if i >= r.opts.MaxDetailReads {
+			// The remaining quotas are counted (RateLimitQuotaCount) but
+			// their definitions are not read.
+			s.detailLimit(fmt.Sprintf("more rate-limit quotas exist than -max-detail-reads (%d) allows; %s counted but not read", r.opts.MaxDetailReads, Plural(len(lr.Keys)-i, "remaining quota was", "remaining quotas were")))
 			break
 		}
 		if d := s.get(ctx, epQuotaRead, name); d != nil {
-			c.RateLimitQuotas = append(c.RateLimitQuotas, SanitizeMap(d))
+			c.RateLimitQuotas = append(c.RateLimitQuotas, r.config(d))
 		}
 	}
 }

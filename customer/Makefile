@@ -19,8 +19,10 @@ VERSION := $(shell cat VERSION 2>/dev/null || echo dev)
 LDFLAGS := -X main.version=$(VERSION)
 GOBUILD := go build -trimpath -ldflags "$(LDFLAGS)"
 
-# Where `make run` writes the report. When empty, the tool creates a new
-# directory per run: ./bao-discovery-output/<UTC timestamp>/
+# Where `make run` writes the report, and `make policy` its request log.
+# When empty, the tool creates a new directory per run:
+# ./bao-discovery-output/<UTC timestamp>/ for `make run` and
+# ./bao-discovery-output/<UTC timestamp>-policy/ for `make policy`.
 # Override: make run OUTPUT_DIR=/some/path
 OUTPUT_DIR ?=
 
@@ -45,17 +47,42 @@ help: ## Show this help
 	@echo "  make test          run the unit tests (no cluster needed)"
 	@echo "  make build         build bin/$(BINARY)"
 	@echo "  export BAO_ADDR=https://openbao.example.com:8200"
-	@echo "  export BAO_TOKEN=<token with the policy in policies/>"
+	@echo "  export BAO_TOKEN=<administrator's token>"
+	@echo "  make policy > bao-discovery-generated.hcl   generate the read-only policy"
+	@echo "  export BAO_TOKEN=<token created from that generated policy>"
 	@echo "  make run           run discovery, write the report"
+	@echo
+	@echo "Where output goes:"
+	@echo "  make run     ./bao-discovery-output/<UTC timestamp>/         report.md, report.json, requests.log"
+	@echo "  make policy  ./bao-discovery-output/<UTC timestamp>-policy/  requests.log of the three reads per namespace"
+	@echo "  Choose another directory with OUTPUT_DIR=/some/path (both targets)."
+	@echo
+	@echo "Exit codes: make itself exits with 2 when the tool fails and prints the"
+	@echo "tool's own code as 'Error <code>'. Run $(BIN_DIR)/$(BINARY) directly to get the code."
 
 .PHONY: verify
-verify: ## Check every file against MANIFEST.sha256
+verify: ## Check every file against MANIFEST.sha256 and look for files that are not in it
 	@if command -v sha256sum >/dev/null 2>&1; then \
 		sha256sum -c --quiet MANIFEST.sha256; \
 	else \
 		shasum -a 256 -c --quiet MANIFEST.sha256; \
 	fi
-	@echo "[OK] All files match MANIFEST.sha256"
+	@# A file that is not in the manifest was not sent with the bundle, and
+	@# an added Go file would be compiled into the tool. The only files
+	@# allowed besides the manifest's are the ones this Makefile and the
+	@# README create: MANIFEST.sha256 itself, bin/ (build output),
+	@# bao-discovery-output/ (reports), policy files (*.hcl) in the top
+	@# directory, and .DS_Store files written by the macOS Finder.
+	@present="$$(find . -type f ! -path './bin/*' ! -path './bao-discovery-output/*' ! -name .DS_Store | LC_ALL=C sort)"; \
+	allowed="$$( { sed 's/^[0-9a-f]*  //' MANIFEST.sha256; echo ./MANIFEST.sha256; find . -maxdepth 1 -type f -name '*.hcl'; } | LC_ALL=C sort -u)"; \
+	extra="$$(comm -23 <(printf '%s\n' "$$present") <(printf '%s\n' "$$allowed"))"; \
+	if [ -n "$$extra" ]; then \
+		echo "[FAIL] These files are not listed in MANIFEST.sha256 (they were not part of the bundle as sent):"; \
+		echo "$$extra"; \
+		echo "Take them out of this directory, or ask for the bundle again. Allowed without a manifest entry: bin/, bao-discovery-output/, *.hcl in the top directory."; \
+		exit 1; \
+	fi
+	@echo "[OK] All files match MANIFEST.sha256 and no other files are present"
 
 .PHONY: test
 test: ## Run unit tests (offline, uses in-process fake servers)
@@ -72,9 +99,13 @@ vet: ## Run go vet and check formatting
 
 .PHONY: build
 build: ## Build bin/bao-discovery for this machine
+	@# Everything this target prints goes to standard error, so that the
+	@# targets that depend on it (policy, static-policy, paths) can be
+	@# redirected to a file that then contains only the tool's own output.
 	@mkdir -p $(BIN_DIR)
-	$(GOBUILD) -o $(BIN_DIR)/$(BINARY) $(PKG)
-	@echo "[OK] Built $(BIN_DIR)/$(BINARY)"
+	@echo '$(GOBUILD) -o $(BIN_DIR)/$(BINARY) $(PKG)' >&2
+	@$(GOBUILD) -o $(BIN_DIR)/$(BINARY) $(PKG) >&2
+	@echo "[OK] Built $(BIN_DIR)/$(BINARY)" >&2
 
 .PHONY: build-all
 build-all: ## Cross-compile for Linux, macOS, and Windows into bin/
@@ -105,7 +136,7 @@ policy: build ## Generate the read-only policy from the cluster's mount tables (
 	@if [ -z "$${BAO_TOKEN:-$${VAULT_TOKEN:-}}" ]; then \
 		echo "[FAIL] BAO_TOKEN is not set. Use a token that may read sys/namespaces, sys/mounts and sys/auth in every namespace." >&2; exit 1; \
 	fi
-	@$(BIN_DIR)/$(BINARY) -generate-policy $(ARGS)
+	@$(BIN_DIR)/$(BINARY) -generate-policy $(if $(OUTPUT_DIR),-output-dir "$(OUTPUT_DIR)") $(ARGS)
 
 .PHONY: static-policy
 static-policy: build ## Print the static part of the policy (no cluster contact, no mount rules)

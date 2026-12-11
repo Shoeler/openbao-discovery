@@ -60,10 +60,260 @@ func (f *findings) add(id, severity, category, title, detail, recommendation str
 	})
 }
 
+// coverageIndex answers "was this actually collected?" for the rules below.
+//
+// It keeps two views of every coverage entry. The status is the one shown in
+// the coverage section. The count status answers a narrower question: is the
+// NUMBER of objects the collector found complete? The two differ in one
+// case: when only -max-detail-reads cut a collector short, the objects were
+// all listed and counted, and merely not all read, so their number is exact
+// although the collector is PARTIAL.
+//
+// A namespace that is unavailable or was not reached has a single coverage
+// entry ("namespace"). The index treats each of its per-namespace collectors
+// as NOT COLLECTED, and remembers that the cluster has such a gap: every
+// total over namespaces is then a lower bound, whatever it counts.
+type coverageIndex struct {
+	collectors map[string]string // collector + "\x00" + namespace -> count status
+	mounts     map[string]string // namespace + "\x00" + mount -> worst status
+	mountCount map[string]string // namespace + "\x00" + mount -> worst count status
+	worst      map[string]string // collector -> worst count status in any namespace
+	best       map[string]string // collector -> best count status in any namespace
+	// gap is true when a namespace is unavailable or was not reached, or
+	// when the namespace walk itself was incomplete, so that namespaces may
+	// exist which the report does not list.
+	gap bool
+}
+
+var statusRank = map[string]int{"": 0, StatusOK: 1, StatusPartial: 2, StatusNotCollected: 3}
+
+// CountStatus returns the status of the numbers a coverage entry produced
+// (see coverageIndex).
+func (e CoverageEntry) CountStatus() string { return countStatus(e) }
+
+// countStatus returns the status of the numbers a coverage entry produced.
+func countStatus(e CoverageEntry) string {
+	if e.noCount {
+		return StatusNotCollected
+	}
+	if e.Status == StatusPartial && e.Failed == 0 && e.gaps == 0 && len(e.Limits) > 0 && e.detailLimits == len(e.Limits) {
+		return StatusOK
+	}
+	return e.Status
+}
+
+func indexCoverage(rep *Report) *coverageIndex {
+	c := &coverageIndex{collectors: map[string]string{}, mounts: map[string]string{}, mountCount: map[string]string{}, worst: map[string]string{}, best: map[string]string{}}
+	record := func(collector, status string) {
+		if statusRank[status] > statusRank[c.worst[collector]] {
+			c.worst[collector] = status
+		}
+		if b, seen := c.best[collector]; !seen || statusRank[status] < statusRank[b] {
+			c.best[collector] = status
+		}
+	}
+	for _, e := range rep.Coverage.Collectors {
+		cs := countStatus(e)
+		record(e.Collector, cs)
+		if e.Collector == "namespaces" && e.Status != StatusOK {
+			c.gap = true
+		}
+		if e.Mount == "" {
+			c.collectors[e.Collector+"\x00"+e.Namespace] = cs
+			continue
+		}
+		key := e.Namespace + "\x00" + e.Mount
+		if statusRank[e.Status] > statusRank[c.mounts[key]] {
+			c.mounts[key] = e.Status
+		}
+		if statusRank[cs] > statusRank[c.mountCount[key]] {
+			c.mountCount[key] = cs
+		}
+	}
+	for _, ns := range rep.Namespaces {
+		if ns.Unavailable == "" && !ns.NotReached {
+			continue
+		}
+		c.gap = true
+		for _, name := range namespaceCollectors {
+			key := name + "\x00" + displayNS(ns.Path)
+			if _, exists := c.collectors[key]; !exists {
+				c.collectors[key] = StatusNotCollected
+				record(name, StatusNotCollected)
+			}
+		}
+	}
+	return c
+}
+
+// index returns the coverage lookup of the report, building it when needed.
+func (rep *Report) index() *coverageIndex {
+	if rep.cov == nil {
+		rep.cov = indexCoverage(rep)
+	}
+	return rep.cov
+}
+
+// collector returns the count status of a per-namespace collector.
+func (c *coverageIndex) collector(ns *Namespace, name string) string {
+	return c.collectors[name+"\x00"+displayNS(ns.Path)]
+}
+
+// combined returns the status that describes a number added up over all
+// entries of the named collectors: OK when all are OK, NOT COLLECTED when
+// none delivered anything, PARTIAL otherwise. Collectors whose name ends in
+// "." are matched by prefix ("secrets." matches every secrets collector).
+// seen reports whether any entry matched.
+func (c *coverageIndex) combined(names ...string) (status string, seen bool) {
+	worst, best := "", ""
+	for name, w := range c.worst {
+		match := false
+		for _, n := range names {
+			match = match || name == n || (strings.HasSuffix(n, ".") && strings.HasPrefix(name, n))
+		}
+		if !match {
+			continue
+		}
+		if statusRank[w] > statusRank[worst] {
+			worst = w
+		}
+		if b := c.best[name]; !seen || statusRank[b] < statusRank[best] {
+			best = b
+		}
+		seen = true
+	}
+	switch {
+	case !seen || worst == StatusOK:
+		return StatusOK, seen
+	case best == StatusNotCollected:
+		return StatusNotCollected, seen
+	}
+	return StatusPartial, seen
+}
+
+// total returns the status of a cluster-wide total.
+//
+// sources are the collectors that produce the number. For a number that
+// comes from inside mounts (KV secrets, roles, keys) these are the per-mount
+// collectors, and lists names the mount-table collector that tells the tool
+// which mounts exist. The status follows the sources alone, so that
+// contents which were skipped or could not be read are NOT COLLECTED even
+// though the mount table was read. The mount table only matters in two
+// ways: when no mount of the kind is known, its status is the answer (no
+// mount table, no knowledge), and when it is incomplete, a complete total
+// becomes a lower bound. The same demotion applies when a namespace is
+// missing from the report.
+func (c *coverageIndex) total(sources []string, lists ...string) string {
+	status, seen := c.combined(sources...)
+	if len(lists) > 0 {
+		listStatus, _ := c.combined(lists...)
+		switch {
+		case !seen:
+			status = listStatus
+		case status == StatusOK && listStatus != StatusOK:
+			status = StatusPartial
+		}
+	}
+	clusterWide := true
+	for _, name := range append(append([]string{}, sources...), lists...) {
+		clusterWide = clusterWide && strings.HasPrefix(name, "cluster.")
+	}
+	if c.gap && !clusterWide && status == StatusOK {
+		status = StatusPartial
+	}
+	return status
+}
+
+// inventory returns the status of an inventory item of the summary. Finding
+// titles use the same function, so that a title and the summary never
+// disagree about whether a number is a lower bound.
+func (c *coverageIndex) inventory(key string) string {
+	sources, lists := inventorySources(key)
+	return c.total(sources, lists...)
+}
+
+// Plural renders a count with its noun: "1 namespace", "2 namespaces",
+// "0 namespaces". The plural form is passed in full, because English
+// plurals are not regular ("policy", "policies").
+func Plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
+// Pick returns the singular or the plural form of a word (usually a verb:
+// "is"/"are", "holds"/"hold") to agree with a count.
+func Pick(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+// qualify renders a count together with what is known about its
+// completeness, so that a number is never stated more firmly than the
+// collection behind it allows.
+func qualify(n int, status string) string {
+	switch status {
+	case StatusNotCollected:
+		return "not collected"
+	case StatusPartial:
+		return fmt.Sprintf("at least %d", n)
+	}
+	return fmt.Sprint(n)
+}
+
+// atLeast puts "at least " in front of a title number when status is not OK.
+func atLeast(status string) string {
+	if status != StatusOK && status != "" {
+		return "at least "
+	}
+	return ""
+}
+
 // mountRef pairs a mount with its namespace for iteration.
 type mountRef struct {
 	ns *Namespace
 	m  *Mount
+	// status is the worst coverage status of the mount's collectors, or ""
+	// when no type-specific collector exists for the mount.
+	status string
+	// counts is the same for the numbers of objects found in the mount; it
+	// is OK when only -max-detail-reads cut the collector short.
+	counts string
+}
+
+// count renders the size of a named collection of the mount: the number,
+// "at least N" when the list was truncated or the collector was cut short,
+// and "not collected" when the collection is missing because it could not
+// be read.
+func (x mountRef) count(name string) string {
+	var c *Collection
+	if x.m.Detail != nil {
+		c = x.m.Detail.Collections[name]
+	}
+	switch {
+	case c == nil && (x.status == StatusNotCollected || x.status == StatusPartial):
+		return "not collected"
+	case c == nil:
+		return "0"
+	case c.Truncated || x.counts == StatusPartial:
+		return qualify(c.Count, StatusPartial)
+	}
+	return fmt.Sprint(c.Count)
+}
+
+// lower reports whether the size of a named collection of the mount is a
+// lower bound.
+func (x mountRef) lower(name string) bool {
+	return x.collection(name).Truncated || x.counts == StatusPartial || x.counts == StatusNotCollected
+}
+
+// ref builds the mountRef of a mount.
+func (rep *Report) ref(ns *Namespace, m *Mount) mountRef {
+	key := displayNS(ns.Path) + "\x00" + m.Path
+	return mountRef{ns, m, rep.index().mounts[key], rep.index().mountCount[key]}
 }
 
 func (x mountRef) label() string {
@@ -86,7 +336,7 @@ func secretMounts(rep *Report, types ...string) []mountRef {
 	for _, ns := range rep.Namespaces {
 		for _, m := range ns.SecretMounts {
 			if len(types) == 0 || want[m.Type] {
-				out = append(out, mountRef{ns, m})
+				out = append(out, rep.ref(ns, m))
 			}
 		}
 	}
@@ -99,7 +349,7 @@ func authMounts(rep *Report, types ...string) []mountRef {
 	for _, ns := range rep.Namespaces {
 		for _, m := range ns.AuthMounts {
 			if len(types) == 0 || want[baseType(m.Type)] {
-				out = append(out, mountRef{ns, m})
+				out = append(out, rep.ref(ns, m))
 			}
 		}
 	}
@@ -109,6 +359,7 @@ func authMounts(rep *Report, types ...string) []mountRef {
 // Analyze applies every rule to the report and returns the findings sorted
 // by severity and ID.
 func Analyze(rep *Report) []Finding {
+	rep.cov = indexCoverage(rep)
 	f := &findings{}
 	rulesPlatform(rep, f)
 	rulesNamespaces(rep, f)
@@ -140,15 +391,41 @@ func rulesPlatform(rep *Report, f *findings) {
 
 	f.add("PLAT-001", SeverityInfo, catPlatform,
 		fmt.Sprintf("Source cluster runs OpenBao %s", orUnknown(c.Version)),
-		"OpenBao was forked from Vault 1.14 and the two products have diverged since. This report assumes an API-level migration: "+
+		"OpenBao was forked from the Vault 1.14 code line (according to the OpenBao project, shortly after 1.14.8 and before the licence change) and the two products have diverged since. This report assumes an API-level migration: "+
 			"configuration and secrets are read from OpenBao and written to a newly built Vault Enterprise cluster. "+
-			"Whether Vault Enterprise can start from OpenBao storage or from an OpenBao Raft snapshot was not verified by this tool and must not be assumed.",
+			"Whether Vault Enterprise can start from OpenBao storage or from an OpenBao Raft snapshot was not verified by this tool and must not be assumed; "+
+			"the OpenBao project states that it makes no guarantees about storage compatibility with Vault.",
 		"Confirm the migration approach with HashiCorp before detailed planning. Treat the target as a new cluster with its own initialisation, seal and root of trust.",
 		[]string{"version: " + orUnknown(c.Version), "build date: " + orUnknown(c.BuildDate), "cluster name: " + orUnknown(c.ClusterName)})
 
+	if c.VersionNote != "" {
+		f.add("PLAT-006", SeverityInfo, catPlatform, "The server version is outside the range this tool was tested against",
+			"This tool was run against "+TestedVersions+" while it was built. On any other version an API path may be missing, may have moved or may answer in a different shape, "+
+				"and the tool then uses its most conservative behaviour. Counts and findings may be incomplete in ways the coverage section cannot show.",
+			"Review the results with extra care: compare a sample of the counts (mounts, KV secrets, policies) with the server, and check requests.log for unexpected status codes.",
+			[]string{c.VersionNote})
+	}
+	if c.NamespacesUnsupported {
+		f.add("NS-003", SeverityInfo, catNamespaces, "This OpenBao version has no namespaces",
+			"The server answered the namespace listing with \"unsupported path\". OpenBao has namespaces from version 2.3, so everything on this cluster lives in a single namespace.",
+			"Decide whether the target Vault Enterprise cluster keeps the single-namespace layout or introduces namespaces as part of the migration.",
+			[]string{"server version: " + orUnknown(c.Version)})
+	}
+
 	storage := orUnknown(c.StorageType)
-	ev := []string{"storage type: " + storage, fmt.Sprintf("HA enabled: %t", c.HAEnabled),
-		fmt.Sprintf("nodes reported by sys/ha-status: %d", c.NodeCount), fmt.Sprintf("Raft peers: %d", c.RaftPeers)}
+	// A number that was not read is "not collected", never 0.
+	clusterCount := func(n int, collector string) string {
+		switch st := rep.index().collectors[collector+"\x00root"]; {
+		case st == StatusNotCollected:
+			return "not collected"
+		case collector == "cluster.raft_configuration" && c.StorageType != "" && c.StorageType != "raft":
+			return "not applicable (the storage type is not raft)"
+		}
+		return fmt.Sprint(n)
+	}
+	nodes := "nodes reported by sys/ha-status: " + clusterCount(c.NodeCount, "cluster.ha_status")
+	ev := []string{"storage type: " + storage, fmt.Sprintf("HA enabled: %t", c.HAEnabled), nodes,
+		"Raft peers: " + clusterCount(c.RaftPeers, "cluster.raft_configuration")}
 	switch c.StorageType {
 	case "raft":
 		f.add("PLAT-002", SeverityInfo, catPlatform, "Integrated storage (Raft) is in use",
@@ -191,7 +468,7 @@ func rulesPlatform(rep *Report, f *findings) {
 	f.add("PLAT-004", SeverityInfo, catPlatform, "No replication state exists on the source",
 		"OpenBao has no performance or disaster-recovery replication. If the target design uses Vault Enterprise replication, it is a new design element rather than something to migrate.",
 		"Decide on the target topology (single cluster, DR secondary, performance replication) as part of the design.",
-		[]string{fmt.Sprintf("HA enabled: %t", c.HAEnabled), fmt.Sprintf("nodes reported by sys/ha-status: %d", c.NodeCount)})
+		[]string{fmt.Sprintf("HA enabled: %t", c.HAEnabled), nodes})
 
 	var wrapped []string
 	for _, x := range secretMounts(rep) {
@@ -201,7 +478,7 @@ func rulesPlatform(rep *Report, f *findings) {
 	}
 	if len(wrapped) > 0 {
 		f.add("PLAT-005", SeverityInfo, catPlatform, "Mounts with seal wrapping enabled",
-			"These mounts were created with seal_wrap=true. Seal wrapping only has an effect with certain seals; decide whether the target mounts need it.",
+			"These mounts were created with seal_wrap=true. To our knowledge OpenBao does not implement seal wrapping, so the setting has no effect on the source. In Vault, seal wrapping is an Enterprise feature that depends on the seal type and on licence entitlements; verify both for the target before deciding whether the target mounts need it.",
 			"Carry the setting over deliberately when recreating the mounts; it can only be set at mount time.", wrapped)
 	}
 }
@@ -219,7 +496,22 @@ func rulesNamespaces(rep *Report, f *findings) {
 		if d := strings.Count(ns.Path, "/") + 1; d > depth {
 			depth = d
 		}
-		ev = append(ev, fmt.Sprintf("%s (%d secrets mounts, %d auth mounts, %d ACL policies)", ns.Path, len(ns.SecretMounts), len(ns.AuthMounts), len(ns.Policies)))
+		// Internal mounts (sys, identity, cubbyhole) are left out, as in the
+		// inventory summary, so that the two sets of numbers agree.
+		secretCount := 0
+		for _, m := range ns.SecretMounts {
+			if !internalMountTypes[m.Type] {
+				secretCount++
+			}
+		}
+		cov := rep.index()
+		if ns.Unavailable != "" || ns.NotReached {
+			ev = append(ev, fmt.Sprintf("%s (not collected)", ns.Path))
+		} else {
+			ev = append(ev, fmt.Sprintf("%s (secrets mounts: %s, auth mounts: %s, ACL policies: %s)", ns.Path,
+				qualify(secretCount, cov.collector(ns, "mounts.secrets")), qualify(len(ns.AuthMounts), cov.collector(ns, "mounts.auth")),
+				qualify(countPolicies(rep, ns).migratable, cov.collector(ns, "policies.acl"))))
+		}
 		if boolean(ns.Info, "locked") || boolean(ns.Info, "tainted") || ns.Unavailable != "" {
 			entry := fmt.Sprintf("%s (locked=%t, tainted=%t)", ns.Path, boolean(ns.Info, "locked"), boolean(ns.Info, "tainted"))
 			if ns.Unavailable != "" {
@@ -228,11 +520,16 @@ func rulesNamespaces(rep *Report, f *findings) {
 			flagged = append(flagged, entry)
 		}
 	}
-	f.add("NS-001", SeverityInfo, catNamespaces, fmt.Sprintf("%d namespaces are in use below the start namespace", len(rep.Namespaces)-1),
+	children := len(rep.Namespaces) - 1
+	nsTitle := fmt.Sprintf("%s %s in use below the start namespace", Plural(children, "namespace", "namespaces"), Pick(children, "is", "are"))
+	if rep.index().inventory("namespaces") != StatusOK {
+		nsTitle = fmt.Sprintf("At least %s %s in use below the start namespace (the namespace walk was incomplete)", Plural(children, "namespace", "namespaces"), Pick(children, "is", "are"))
+	}
+	f.add("NS-001", SeverityInfo, catNamespaces, nsTitle,
 		"Vault Enterprise supports namespaces, so the hierarchy can be recreated. Every namespace has its own mounts, policies and identity store and is migrated separately. "+
 			"Namespace IDs and mount accessors will be different on the target.",
 		"Recreate the namespace hierarchy first, then migrate each namespace. Review whether the existing hierarchy is still the desired design.",
-		append([]string{fmt.Sprintf("maximum depth: %d", depth)}, ev...))
+		append([]string{fmt.Sprintf("maximum depth: %d", depth), "the mount counts leave out the internal sys, identity and cubbyhole mounts, and the policy counts leave out the built-in policies and the policies of the token used for this run"}, ev...))
 	if len(flagged) > 0 {
 		f.add("NS-002", SeverityWarn, catNamespaces, "Some namespaces are locked, tainted or otherwise unavailable",
 			"A locked namespace rejects API requests, and a tainted namespace is in the process of being deleted. This tool does not send requests to such a namespace, so its contents are missing from this report. "+
@@ -260,9 +557,11 @@ func rulesPlugins(rep *Report, f *findings) {
 	}
 	if len(external) > 0 {
 		f.add("PLUG-001", SeverityWarn, catPlugins, "External plugins are registered or in use",
-			"External plugins are separate binaries registered in the plugin catalogue. They are not part of Vault Enterprise; each one must be obtained or built for the target, registered there, and tested. "+
+			"External plugins are separate binaries registered in the plugin catalogue. Check each one against the target Vault version first: according to the OpenBao 2.7.0 release notes, OpenBao moved the LDAP, Kerberos and RADIUS auth methods and the LDAP secrets engine out of its main binary, "+
+				"so on OpenBao 2.7 and later they appear here as external plugins, while Vault ships plugins of the same names built in (verify for the target version). "+
+				"A plugin without a built-in equivalent in Vault must be obtained or built for the target, registered there, and tested. "+
 				"A plugin built against the OpenBao SDK is not guaranteed to work with Vault; verify each plugin with its vendor or maintainer.",
-			"For each external plugin, identify its source and owner and confirm a Vault-compatible build exists, or plan a replacement.", external)
+			"For each external plugin, first check whether the target Vault version has it built in. Otherwise identify its source and owner and confirm a Vault-compatible build exists, or plan a replacement.", external)
 	}
 	if len(unknown) > 0 {
 		f.add("PLUG-002", SeverityWarn, catPlugins, "Mount types that are not in this tool's list of Vault built-in plugins",
@@ -289,7 +588,7 @@ func rulesPlugins(rep *Report, f *findings) {
 	for _, ns := range rep.Namespaces {
 		if ns.ExternalKeyConfigs > 0 {
 			total += ns.ExternalKeyConfigs
-			ek = append(ek, fmt.Sprintf("namespace %s: %d external key configurations", displayNS(ns.Path), ns.ExternalKeyConfigs))
+			ek = append(ek, fmt.Sprintf("namespace %s: %s", displayNS(ns.Path), Plural(ns.ExternalKeyConfigs, "external key configuration", "external key configurations")))
 		}
 	}
 	if total > 0 {
@@ -305,44 +604,94 @@ func rulesKV(rep *Report, f *findings) {
 		return
 	}
 	var sizing, history, extras, partial, v1 []string
-	secrets, versions := 0, 0
+	secrets, versions, complete := 0, 0, 0
+	skipped := ""
+	for _, area := range rep.Options.Skip {
+		if area == "kv" || area == "secrets" {
+			skipped = "-skip " + area
+		}
+	}
 	for _, x := range mounts {
+		isV1 := str(x.m.Options, "version") != "2"
 		if x.m.Detail == nil || x.m.Detail.KV == nil {
-			partial = append(partial, x.label()+": not walked")
+			// Skipping KV on request is not a defect of the walk, so it is
+			// stated as what it is and does not raise KV-005.
+			why := "not collected"
+			if skipped != "" {
+				why = "not collected (skipped with " + skipped + ")"
+			} else {
+				partial = append(partial, x.label()+": not walked")
+			}
+			sizing = append(sizing, x.label()+": "+why)
+			if isV1 {
+				v1 = append(v1, x.label()+": secrets "+why)
+			}
 			continue
 		}
 		k := x.m.Detail.KV
+		// A walk is complete only when nothing cut it short and no request
+		// of the mount's collector failed. Otherwise every count of the
+		// mount is a lower bound, or, when nothing could be listed at all,
+		// not a count.
+		st := StatusOK
+		switch {
+		case x.status == StatusNotCollected:
+			st = StatusNotCollected
+		case k.Truncated || k.FoldersNotListed > 0 || k.MetadataUnavailable > 0 || x.status == StatusPartial:
+			st = StatusPartial
+		}
+		if st == StatusOK {
+			complete++
+		}
 		secrets += k.SecretCount
 		versions += k.TotalVersions
 		if k.Version == 1 {
-			v1 = append(v1, fmt.Sprintf("%s: %d secrets", x.label(), k.SecretCount))
-			sizing = append(sizing, fmt.Sprintf("%s (KV v1): %d secrets, depth %d", x.label(), k.SecretCount, k.MaxDepth))
+			v1 = append(v1, fmt.Sprintf("%s: secrets: %s", x.label(), qualify(k.SecretCount, st)))
+			sizing = append(sizing, fmt.Sprintf("%s (KV v1): secrets: %s, depth %d", x.label(), qualify(k.SecretCount, st), k.MaxDepth))
 		} else {
-			sizing = append(sizing, fmt.Sprintf("%s (KV v2): %d secrets, %d stored versions, depth %d", x.label(), k.SecretCount, k.TotalVersions, k.MaxDepth))
+			sizing = append(sizing, fmt.Sprintf("%s (KV v2): secrets: %s, stored versions: %s, depth %d", x.label(), qualify(k.SecretCount, st), qualify(k.TotalVersions, st), k.MaxDepth))
 		}
-		if k.SecretsWithHistory > 0 || k.DeletedVersions > 0 || k.DestroyedVersions > 0 {
-			history = append(history, fmt.Sprintf("%s: %d secrets with more than one version, %d soft-deleted versions, %d destroyed versions, %d secrets whose current version is deleted or destroyed",
-				x.label(), k.SecretsWithHistory, k.DeletedVersions, k.DestroyedVersions, k.SecretsCurrentlyDeleted))
+		if k.SecretsWithHistory > 0 || k.DeletedVersions > 0 || k.DestroyedVersions > 0 || k.ScheduledDeletionVersions > 0 {
+			history = append(history, fmt.Sprintf("%s: %s with more than one version, %s, %s, %s whose current version is deleted or destroyed, %s scheduled for deletion by delete_version_after",
+				x.label(), Plural(k.SecretsWithHistory, "secret", "secrets"), Plural(k.DeletedVersions, "soft-deleted version", "soft-deleted versions"), Plural(k.DestroyedVersions, "destroyed version", "destroyed versions"),
+				Plural(k.SecretsCurrentlyDeleted, "secret", "secrets"), Plural(k.ScheduledDeletionVersions, "live version", "live versions")))
 		}
 		cfg := object(x.m.Detail.Config, "config")
 		dva := str(cfg, "delete_version_after")
 		mountTuned := integer(cfg, "max_versions") != 0 || boolean(cfg, "cas_required") || (dva != "" && dva != "0s")
 		if k.SecretsWithCustomMetadata > 0 || k.SecretsWithOwnSettings > 0 || mountTuned {
-			extras = append(extras, fmt.Sprintf("%s: %d secrets with custom metadata, %d secrets with per-secret settings, mount config max_versions=%d cas_required=%t delete_version_after=%s",
-				x.label(), k.SecretsWithCustomMetadata, k.SecretsWithOwnSettings, integer(cfg, "max_versions"), boolean(cfg, "cas_required"), orUnknown(dva)))
+			extras = append(extras, fmt.Sprintf("%s: %s with custom metadata, %s with per-secret settings, mount config max_versions=%d cas_required=%t delete_version_after=%s",
+				x.label(), Plural(k.SecretsWithCustomMetadata, "secret", "secrets"), Plural(k.SecretsWithOwnSettings, "secret", "secrets"), integer(cfg, "max_versions"), boolean(cfg, "cas_required"), orUnknown(dva)))
 		}
 		if k.Truncated || k.FoldersNotListed > 0 || k.MetadataUnavailable > 0 {
 			partial = append(partial, fmt.Sprintf("%s: truncated=%t (%s), folders not listed=%d, secrets without readable metadata=%d",
 				x.label(), k.Truncated, orUnknown(k.TruncatedReason), k.FoldersNotListed, k.MetadataUnavailable))
 		}
 	}
-	f.add("KV-001", SeverityInfo, catKV, fmt.Sprintf("%d KV mounts hold %d secrets and %d stored versions", len(mounts), secrets, versions),
+	// The title follows the same status as the summary line for KV
+	// secrets, so the two cannot disagree about lower bounds.
+	nMounts := Plural(len(mounts), "KV mount", "KV mounts")
+	content := fmt.Sprintf("%s and %s", Plural(secrets, "secret", "secrets"), Plural(versions, "stored version", "stored versions"))
+	kvTitle := fmt.Sprintf("%s %s %s", nMounts, Pick(len(mounts), "holds", "hold"), content)
+	switch st := rep.index().inventory("kv_secrets"); {
+	case complete == 0 && secrets == 0 && st != StatusOK:
+		kvTitle = fmt.Sprintf("%s%s %s; their contents were not collected", capitalAtLeast(rep.index().inventory("secret_mounts")), nMounts, Pick(len(mounts), "exists", "exist"))
+		if skipped != "" {
+			kvTitle += " (skipped with " + skipped + ")"
+		}
+	case complete < len(mounts):
+		kvTitle = fmt.Sprintf("At least %s in %s (lower bounds: %d of the mounts %s walked completely)", content, nMounts, complete, Pick(complete, "was", "were"))
+	case st != StatusOK:
+		kvTitle = fmt.Sprintf("At least %s in %s (lower bounds: %s)", content, nMounts, rep.index().why())
+	}
+	f.add("KV-001", SeverityInfo, catKV, kvTitle,
 		"KV data is migrated by reading every secret from OpenBao and writing it to Vault Enterprise. The counts determine how long the copy runs and how it should be batched. No secret value was read to produce them.",
 		"Use the per-mount counts to plan copy batches and a verification step (for example comparing key counts and metadata per mount).", sizing)
 	if len(history) > 0 {
 		f.add("KV-002", SeverityWarn, catKV, "KV version history cannot be reproduced exactly through the API",
 			"Secrets written to the target become new versions there. Copying only the current version drops the history. Replaying all versions keeps their order, but creation times will be those of the migration, "+
-				"destroyed versions have no data left to copy, soft-deleted versions have to be undeleted on the source or skipped, and version numbers will not line up where older versions were already pruned.",
+				"destroyed versions have no data left to copy, soft-deleted versions have to be undeleted on the source or skipped, and version numbers will not line up where older versions were already pruned. "+
+				"Versions that are scheduled for deletion (delete_version_after) are still readable today; whether they still exist at cutover depends on their remaining lifetime, and on the target their lifetime starts again when they are written.",
 			"Decide with the secret owners whether only current versions or the full history are migrated, and how soft-deleted secrets are treated.", history)
 	}
 	if len(extras) > 0 {
@@ -359,21 +708,23 @@ func rulesKV(rep *Report, f *findings) {
 	if len(partial) > 0 {
 		f.add("KV-005", SeverityWarn, catKV, "KV inventory is incomplete for some mounts",
 			"The walk of these mounts was cut short or parts could not be read. Their counts are lower bounds.",
-			"Rerun with higher -max-list or -max-kv-secrets limits, or extend the discovery policy, before using the numbers for planning.", partial)
+			"Check the coverage section for the reason given for each mount. Where a limit was reached, rerun with a higher -max-list or -max-kv-secrets; where permission was denied, generate the discovery policy again; then use the numbers for planning.", partial)
 	}
 }
 
 func rulesTransit(rep *Report, f *findings) {
-	var locked, exportable, derived []string
+	var locked, exportable, derived, xchacha []string
 	nLocked, nExportable, nKeys := 0, 0, 0
+	keysLower := rep.index().inventory("transit_keys") != StatusOK
 	for _, x := range secretMounts(rep, "transit") {
+		keysLower = keysLower || x.lower("keys")
 		nKeys += x.collection("keys").Count
 		for _, it := range x.collection("keys").Items {
 			a := it.Attributes
 			if a == nil {
 				continue
 			}
-			desc := fmt.Sprintf("%s key %q: type %s, %d versions, min_decryption_version %d", x.label(), it.Name, orUnknown(str(a, "type")), integer(a, "version_count"), integer(a, "min_decryption_version"))
+			desc := fmt.Sprintf("%s key %q: type %s, versions: %v, min_decryption_version %d", x.label(), it.Name, orUnknown(str(a, "type")), orUnknownValue(a["version_count"]), integer(a, "min_decryption_version"))
 			if boolean(a, "exportable") {
 				nExportable++
 				exportable = append(exportable, desc+fmt.Sprintf(", allow_plaintext_backup %t", boolean(a, "allow_plaintext_backup")))
@@ -381,13 +732,16 @@ func rulesTransit(rep *Report, f *findings) {
 				nLocked++
 				locked = append(locked, desc)
 			}
+			if strings.HasPrefix(str(a, "type"), "xchacha20") {
+				xchacha = append(xchacha, desc)
+			}
 			if boolean(a, "derived") || boolean(a, "convergent_encryption") {
 				derived = append(derived, fmt.Sprintf("%s key %q: derived=%t convergent_encryption=%t", x.label(), it.Name, boolean(a, "derived"), boolean(a, "convergent_encryption")))
 			}
 		}
 	}
 	if nLocked > 0 {
-		f.add("TRANSIT-001", SeverityBlocker, catTransit, countTitle(nLocked, nLocked+nExportable, nKeys, "transit keys are not exportable", "transit keys", "are not exportable"),
+		f.add("TRANSIT-001", SeverityBlocker, catTransit, countTitle(nLocked, nLocked+nExportable, nKeys, keysLower, Pick(nLocked, "transit key is not exportable", "transit keys are not exportable"), "transit keys", Pick(nLocked, "is not exportable", "are not exportable")),
 			"A transit key with exportable=false cannot be read out of OpenBao through the API. Ciphertext, signatures and HMACs produced with such a key can only be processed by a cluster that holds the same key material, so these keys cannot simply be recreated on Vault Enterprise. "+
 				"The usual options are: (a) the key owner marks the key exportable on the source, which cannot be undone and is a security decision, then the key is exported and imported into Vault; "+
 				"or (b) a new key is created in Vault and applications re-encrypt their data during a transition period in which both clusters run (decrypt with OpenBao, encrypt with Vault). Option (b) is not possible for existing signatures. "+
@@ -395,11 +749,16 @@ func rulesTransit(rep *Report, f *findings) {
 			"Agree an approach per key with its owner. Verify with HashiCorp how exported key versions are imported into Vault Enterprise for each key type, and verify OpenBao-to-Vault backup compatibility before relying on backup and restore. Test decryption of sample ciphertext on the target before cutover.", locked)
 	}
 	if nExportable > 0 {
-		f.add("TRANSIT-002", SeverityWarn, catTransit, countTitle(nExportable, nLocked+nExportable, nKeys, "transit keys are exportable and can be moved with an export and import procedure", "transit keys", "are exportable and can be moved with an export and import procedure"),
+		f.add("TRANSIT-002", SeverityWarn, catTransit, countTitle(nExportable, nLocked+nExportable, nKeys, keysLower, Pick(nExportable, "transit key is exportable and can be moved with an export and import procedure", "transit keys are exportable and can be moved with an export and import procedure"), "transit keys", Pick(nExportable, "is exportable and can be moved with an export and import procedure", "are exportable and can be moved with an export and import procedure")),
 			"Exportable keys can be read with the transit export endpoint and brought into Vault Enterprise through its key import (bring-your-own-key) endpoints. Every key version that is still needed for decryption or verification has to be moved, and exported key material must be protected in transit. "+
 				"Alternatively, the transit backup and restore endpoints move a key with all its versions in one step; a backup additionally requires allow_plaintext_backup to be set on the key (shown per key below), which, like exportable, cannot be turned off again. "+
 				"This tool called neither the export nor the backup endpoint.",
 			"Write and rehearse an export and import procedure. Verify that the import supports each key type in use and preserves version numbers, because ciphertext embeds the key version. If backup and restore is preferred, verify OpenBao-to-Vault backup compatibility with HashiCorp first.", exportable)
+	}
+	if len(xchacha) > 0 {
+		f.add("TRANSIT-004", SeverityWarn, catTransit, "Transit keys use the key type xchacha20-poly1305",
+			"OpenBao offers the transit key type xchacha20-poly1305. To our knowledge Vault's transit engine has no key type of that name (a backup and import test against a Vault 2.2.2 community server found none), so these keys may have no destination on the target and data encrypted with them would have to be re-encrypted with another key type while the source still runs. Verify against the target version.",
+			"Verify whether the target Vault Enterprise version supports this key type. If it does not, plan re-encryption of the data protected by these keys.", xchacha)
 	}
 	if len(derived) > 0 {
 		f.add("TRANSIT-003", SeverityWarn, catTransit, "Transit keys use key derivation or convergent encryption",
@@ -411,7 +770,9 @@ func rulesTransit(rep *Report, f *findings) {
 func rulesPKI(rep *Report, f *findings) {
 	var roots, inters, acme, cel, stored, urls []string
 	nIssuers, nInspected := 0, 0
+	issuersLower := rep.index().inventory("pki_issuers") != StatusOK
 	for _, x := range secretMounts(rep, "pki") {
+		issuersLower = issuersLower || x.lower("issuers")
 		nIssuers += x.collection("issuers").Count
 		for _, it := range x.collection("issuers").Items {
 			a := it.Attributes
@@ -435,11 +796,11 @@ func rulesPKI(rep *Report, f *findings) {
 			acme = append(acme, fmt.Sprintf("%s: ACME enabled, eab_policy=%s", x.label(), orUnknown(str(object(x.m.Detail.Config, "acme"), "eab_policy"))))
 		}
 		if n := x.collection("cel_roles").Count; n > 0 {
-			cel = append(cel, fmt.Sprintf("%s: %d CEL roles", x.label(), n))
+			cel = append(cel, fmt.Sprintf("%s: %s", x.label(), Plural(n, "CEL role", "CEL roles")))
 		}
 		sc, rc := x.collection("stored_certificates"), x.collection("revoked_certificates")
 		if sc.Count > 0 || rc.Count > 0 {
-			stored = append(stored, fmt.Sprintf("%s: %d stored certificates%s, %d revoked%s", x.label(), sc.Count, lowerBound(sc), rc.Count, lowerBound(rc)))
+			stored = append(stored, fmt.Sprintf("%s: %s%s, %d revoked%s", x.label(), Plural(sc.Count, "stored certificate", "stored certificates"), lowerBound(sc), rc.Count, lowerBound(rc)))
 		}
 		u := object(x.m.Detail.Config, "urls")
 		for _, k := range []string{"issuing_certificates", "crl_distribution_points", "ocsp_servers", "delta_crl_distribution_points"} {
@@ -451,12 +812,12 @@ func rulesPKI(rep *Report, f *findings) {
 	const keyText = "The private key of an existing PKI issuer cannot be read through the OpenBao API. An issuer can therefore only be recreated on Vault Enterprise with the same key if the organisation holds a copy of that key outside OpenBao " +
 		"(for example because it was generated externally and imported, or was exported when it was generated). "
 	if len(roots) > 0 {
-		f.add("PKI-001", SeverityBlocker, catPKI, countTitle(len(roots), nInspected, nIssuers, "root CA issuers have their private key inside OpenBao", "PKI issuers", "are root CAs with their private key inside OpenBao"),
+		f.add("PKI-001", SeverityBlocker, catPKI, countTitle(len(roots), nInspected, nIssuers, issuersLower, Pick(len(roots), "root CA issuer has its private key inside OpenBao", "root CA issuers have their private key inside OpenBao"), "PKI issuers", Pick(len(roots), "is a root CA with its private key inside OpenBao", "are root CAs with their private key inside OpenBao")),
 			keyText+"Without such a copy, a new root must be created for the target, and every system that trusts the current root needs the new root distributed to it (or the new CA is cross-signed by the old one while the old cluster still runs).",
 			"Establish for each root whether its key exists outside OpenBao. If not, plan a root rollover with a trust distribution period before cutover.", roots)
 	}
 	if len(inters) > 0 {
-		f.add("PKI-002", SeverityWarn, catPKI, countTitle(len(inters), nInspected, nIssuers, "intermediate CA issuers have their private key inside OpenBao", "PKI issuers", "are intermediate CAs with their private key inside OpenBao"),
+		f.add("PKI-002", SeverityWarn, catPKI, countTitle(len(inters), nInspected, nIssuers, issuersLower, Pick(len(inters), "intermediate CA issuer has its private key inside OpenBao", "intermediate CA issuers have their private key inside OpenBao"), "PKI issuers", Pick(len(inters), "is an intermediate CA with its private key inside OpenBao", "are intermediate CAs with their private key inside OpenBao")),
 			keyText+"Without such a copy, the usual approach is to generate a new intermediate in Vault Enterprise and have it signed by the same parent CA, so that existing trust chains keep working.",
 			"Plan new intermediates signed by the existing parent CA, and schedule the signing with the owner of the parent.", inters)
 	}
@@ -474,30 +835,78 @@ func rulesPKI(rep *Report, f *findings) {
 	}
 	if len(cel) > 0 {
 		f.add("PKI-005", SeverityWarn, catPKI, "CEL-based PKI roles are defined",
-			"CEL roles (the pki cel/roles API) are an OpenBao feature. To our knowledge Vault has no equivalent API, so these roles have to be re-expressed as standard PKI roles, possibly combined with Sentinel policies in Vault Enterprise. Verify against the target version.",
+			"CEL roles (the pki cel/roles API) are an OpenBao feature. To our knowledge Vault has no equivalent API, so these roles have to be re-expressed as standard PKI roles, possibly combined with Vault Enterprise features such as Sentinel policies or the certificate issuance external policy service (CIEPS); verify which of them the target version and licence offer.",
 			"Review each CEL role with its owner and design the equivalent on the target.", cel)
 	}
 }
 
 func rulesDynamic(rep *Report, f *findings) {
-	total, truncated := 0, false
-	var lev []string
+	// DYN-001. The title says how many leases were counted and, when that
+	// number is not the whole truth, why: the request budget, a stopped
+	// run, a failed request, or a namespace that could not be collected.
+	// Each cause has its own remedy, so they are not folded into one
+	// sentence about an "incomplete walk".
+	total, walked, budget, requests := 0, 0, 0, 0
+	var lev, causes []string
+	cause := func(c string) {
+		for _, existing := range causes {
+			if existing == c {
+				return
+			}
+		}
+		causes = append(causes, c)
+	}
 	for _, ns := range rep.Namespaces {
+		name := displayNS(ns.Path)
+		st := rep.index().collector(ns, "leases")
+		switch {
+		case ns.Unavailable != "" || ns.NotReached:
+			lev = append(lev, fmt.Sprintf("namespace %s: leases were not collected (the namespace was not collected)", name))
+			cause("namespaces that were not collected are not included")
+			continue
+		case st == StatusNotCollected:
+			lev = append(lev, fmt.Sprintf("namespace %s: leases were not collected", name))
+			cause("the leases of some namespaces could not be read")
+			continue
+		}
+		walked++
 		total += ns.Leases.Total
-		truncated = truncated || ns.Leases.Truncated
+		if ns.Leases.Truncated || st == StatusPartial {
+			requests += ns.Leases.Requests
+		}
+		switch {
+		case ns.Leases.BudgetReached:
+			budget++
+			lev = append(lev, fmt.Sprintf("namespace %s: the lease walk stopped at its budget after %s; the counts for this namespace are lower bounds", name, Plural(ns.Leases.Requests, "LIST request", "LIST requests")))
+			cause("the walk reached -max-lease-requests")
+		case ns.Leases.Truncated || st == StatusPartial:
+			lev = append(lev, fmt.Sprintf("namespace %s: the lease walk was incomplete (see the coverage section); the counts for this namespace are lower bounds", name))
+			cause("the walk was cut short, see the coverage section")
+		}
 		for _, p := range sortedKeys(ns.Leases.ByPrefix) {
-			lev = append(lev, fmt.Sprintf("namespace %s: %s: %d leases", displayNS(ns.Path), p, ns.Leases.ByPrefix[p]))
+			lev = append(lev, fmt.Sprintf("namespace %s: %s: %s", name, p, Plural(ns.Leases.ByPrefix[p], "lease", "leases")))
 		}
 	}
-	if total > 0 {
-		title := fmt.Sprintf("%d active leases were counted and will not carry over", total)
-		if truncated {
-			title = fmt.Sprintf("At least %d active leases were counted (the count is truncated) and will not carry over", total)
+	// Nothing is raised when leases were not collected anywhere: that is a
+	// coverage gap (COV-001), not a statement about leases. A walk that was
+	// cut short is different: it proves nothing about the part it did not
+	// reach, so the finding is raised even when the count so far is zero.
+	if walked > 0 && (total > 0 || len(causes) > 0) {
+		title := fmt.Sprintf("%s %s counted and will not carry over", Plural(total, "active lease", "active leases"), Pick(total, "was", "were"))
+		switch {
+		case total == 0:
+			title = fmt.Sprintf("The lease count is unknown (walk stopped after %s); leases will not carry over", Plural(requests, "request", "requests"))
+		case len(causes) > 0:
+			title = fmt.Sprintf("At least %s %s (lower bound: %s) and will not carry over", Plural(total, "active lease", "active leases"), Pick(total, "exists", "exist"), strings.Join(causes, "; "))
+		}
+		recommendation := "Plan the cutover so that outstanding leases are either left to expire or revoked on the source, and make sure clients handle re-authentication."
+		if budget > 0 {
+			recommendation += " To count all leases, rerun with a higher -max-lease-requests."
 		}
 		f.add("DYN-001", SeverityWarn, catDynamic, title,
-			"Leases track tokens and dynamic credentials issued by OpenBao. They are not migrated. Credentials that OpenBao created in target systems stay valid until their TTL ends or OpenBao revokes them; Vault Enterprise will not know about them and cannot revoke them. "+
+			"Leases track tokens and dynamic credentials issued by OpenBao. They are not migrated. Credentials that OpenBao created in target systems stay valid until their TTL ends or OpenBao revokes them; Vault Enterprise will not know about them. "+
 				"After cutover every client has to authenticate to Vault and request new credentials.",
-			"Plan the cutover so that outstanding leases are either left to expire or revoked on the source, and make sure clients handle re-authentication.", lev)
+			recommendation, lev)
 	}
 
 	var cfg, static []string
@@ -505,19 +914,19 @@ func rulesDynamic(rep *Report, f *findings) {
 		switch x.m.Type {
 		case "database":
 			conns := x.collection("connections")
-			if conns.Count > 0 {
-				cfg = append(cfg, fmt.Sprintf("%s: %d database connections, %d dynamic roles", x.label(), conns.Count, x.collection("roles").Count))
+			if conns.Count > 0 || x.status == StatusNotCollected || x.status == StatusPartial {
+				cfg = append(cfg, fmt.Sprintf("%s: database connections: %s, dynamic roles: %s", x.label(), x.count("connections"), x.count("roles")))
 			}
 			if n := x.collection("static_roles").Count; n > 0 {
-				static = append(static, fmt.Sprintf("%s: %d database static roles", x.label(), n))
+				static = append(static, fmt.Sprintf("%s: database static roles: %s", x.label(), x.count("static_roles")))
 			}
 		case "ldap", "openldap":
-			cfg = append(cfg, fmt.Sprintf("%s: LDAP secrets engine, %d dynamic roles", x.label(), x.collection("dynamic_roles").Count))
+			cfg = append(cfg, fmt.Sprintf("%s: LDAP secrets engine, dynamic roles: %s", x.label(), x.count("dynamic_roles")))
 			if n := x.collection("static_roles").Count; n > 0 {
-				static = append(static, fmt.Sprintf("%s: %d LDAP static roles", x.label(), n))
+				static = append(static, fmt.Sprintf("%s: LDAP static roles: %s", x.label(), x.count("static_roles")))
 			}
 		default:
-			cfg = append(cfg, fmt.Sprintf("%s: %s secrets engine, %d roles", x.label(), x.m.Type, x.collection("roles").Count))
+			cfg = append(cfg, fmt.Sprintf("%s: %s secrets engine, roles: %s", x.label(), x.m.Type, x.count("roles")))
 		}
 	}
 	if len(cfg) > 0 {
@@ -528,7 +937,8 @@ func rulesDynamic(rep *Report, f *findings) {
 	}
 	if len(static) > 0 {
 		f.add("DYN-003", SeverityWarn, catDynamic, "Static roles have passwords managed by OpenBao",
-			"The current passwords of static-role accounts are rotated and stored by OpenBao. When Vault Enterprise takes over a static role it by default sets a new password, and from then on the two clusters must not both rotate the same account.",
+			"The current passwords of static-role accounts are rotated and stored by OpenBao. When Vault Enterprise takes over a static role it by default sets a new password, and from then on the two clusters must not both rotate the same account. "+
+				"The Vault documentation describes options to skip that first rotation when a static role is imported (skip_import_rotation, in recent versions); verify whether the target version has them.",
 			"Schedule the handover of each static account, and disable rotation on the source at cutover.", static)
 	}
 
@@ -552,10 +962,11 @@ func rulesDynamic(rep *Report, f *findings) {
 		}
 	}
 	if len(inline) > 0 {
-		f.add("DYN-004", SeverityWarn, catDynamic, fmt.Sprintf("%d connection strings may contain inline credentials", len(inline)),
+		f.add("DYN-004", SeverityWarn, catDynamic, Plural(len(inline), "connection string", "connection strings")+" may contain inline credentials",
 			"These connection strings do not use the {{username}} and {{password}} templates, and this tool could not establish that they are free of credentials, so their values were withheld from the report "+
-				"(only the scheme and host are shown where they could be extracted safely). The API returns a connection string as it was configured. If a password is embedded in it, that password "+
-				"is readable by everyone who may read the connection configuration on the source, it is not changed by root credential rotation, and it has to be supplied again when the connection is configured on Vault Enterprise.",
+				"(only the scheme and host are shown where they could be extracted safely). What the server returns depends on the form of the string: the password of a URL-form connection string (scheme://user:password@host) is masked by the server when the configuration is read, "+
+				"whereas other forms, such as a MySQL data source name or a key=value string, are returned as they were configured, so a password embedded in one of those is readable by everyone who may read the connection configuration on the source "+
+				"(the masking was observed on Vault and is present in the OpenBao 2.7 source code; verify on your version). In every form, an embedded password is not changed by root credential rotation, and it has to be supplied again when the connection is configured on Vault Enterprise.",
 			"Review each connection string on the source. Where a credential is embedded, plan to configure the target with the username and password fields and the {{username}} and {{password}} templates instead, and consider rotating the embedded credential.", inline)
 	}
 }
@@ -590,13 +1001,21 @@ func findInlineCredentials(v any, where string, out *[]string) {
 // at. When every listed object was inspected it reads, for example, "3
 // transit keys are not exportable"; when detail reads failed or were capped
 // it reads "3 of 5 inspected transit keys are not exportable (2 more could
-// not be inspected)". subject is the phrase for the first form, and
-// inspectedNoun and predicate build the second.
-func countTitle(n, inspected, total int, subject, inspectedNoun, predicate string) string {
-	if inspected >= total {
-		return fmt.Sprintf("%d %s", n, subject)
+// not be inspected)". When the list of objects itself is incomplete (cut by
+// -max-list, or part of the cluster was not collected), lower is true and
+// the title starts with "At least", so that no title states a count more
+// firmly than the collection allows. subject is the phrase for the first
+// form, and inspectedNoun and predicate build the second; the caller picks
+// singular or plural wording.
+func countTitle(n, inspected, total int, lower bool, subject, inspectedNoun, predicate string) string {
+	title := fmt.Sprintf("%d %s", n, subject)
+	if inspected < total {
+		title = fmt.Sprintf("%d of %d inspected %s %s (%d more could not be inspected)", n, inspected, inspectedNoun, predicate, total-inspected)
 	}
-	return fmt.Sprintf("%d of %d inspected %s %s (%d more could not be inspected)", n, inspected, inspectedNoun, predicate, total-inspected)
+	if lower {
+		return "At least " + title
+	}
+	return title
 }
 
 // triState renders a boolean setting as "true", "false" or, when the
@@ -616,10 +1035,10 @@ func rulesSSHAndTOTP(rep *Report, f *findings) {
 			continue
 		}
 		if configured, _ := x.m.Detail.Config["ca_configured"].(bool); configured {
-			ca = append(ca, fmt.Sprintf("%s: SSH CA configured, %d roles", x.label(), x.collection("roles").Count))
+			ca = append(ca, fmt.Sprintf("%s: SSH CA configured, roles: %s", x.label(), x.count("roles")))
 		}
 		if n := x.collection("issuers").Count; n > 1 {
-			multi = append(multi, fmt.Sprintf("%s: %d SSH issuers", x.label(), n))
+			multi = append(multi, fmt.Sprintf("%s: %s", x.label(), Plural(n, "SSH issuer", "SSH issuers")))
 		}
 	}
 	if len(ca) > 0 {
@@ -635,14 +1054,16 @@ func rulesSSHAndTOTP(rep *Report, f *findings) {
 
 	var totp []string
 	n := 0
+	totpLower := rep.index().inventory("totp_keys") != StatusOK
 	for _, x := range secretMounts(rep, "totp") {
+		totpLower = totpLower || x.lower("keys")
 		if c := x.collection("keys"); c.Count > 0 {
 			n += c.Count
-			totp = append(totp, fmt.Sprintf("%s: %d TOTP keys%s", x.label(), c.Count, lowerBound(c)))
+			totp = append(totp, fmt.Sprintf("%s: TOTP keys: %s", x.label(), x.count("keys")))
 		}
 	}
 	if n > 0 {
-		f.add("TOTP-001", SeverityWarn, catOther, fmt.Sprintf("%d TOTP keys cannot be read back from OpenBao", n),
+		f.add("TOTP-001", SeverityWarn, catOther, fmt.Sprintf("%s%s cannot be read back from OpenBao", capitalAtLeast(lowerStatus(totpLower)), Plural(n, "TOTP key", "TOTP keys")),
 			"The TOTP secrets engine does not return the seed of an existing key, so the keys cannot be copied through the API. A key can be recreated on the target with the same seed only if the seed is held outside OpenBao, "+
 				"for example because the key was imported from a third-party service or its seed was recorded when OpenBao generated it. Otherwise the key has to be created anew, and whatever shares the seed (an authenticator app or a third-party service) has to be enrolled again. "+
 				"This tool listed the key names only.",
@@ -653,6 +1074,8 @@ func rulesSSHAndTOTP(rep *Report, f *findings) {
 func rulesAuth(rep *Report, f *findings) {
 	var approle, userpass, external, cel, cert, tokenRoles []string
 	nRoles, nUsers := 0, 0
+	rolesLower := rep.index().total([]string{"auth.approle"}, "mounts.auth") != StatusOK
+	usersLower := rep.index().total([]string{"auth.userpass"}, "mounts.auth") != StatusOK
 	for _, x := range authMounts(rep) {
 		switch baseType(x.m.Type) {
 		case "approle":
@@ -665,16 +1088,24 @@ func rulesAuth(rep *Report, f *findings) {
 			}
 			if c.Count > 0 {
 				nRoles += c.Count
-				approle = append(approle, fmt.Sprintf("%s: %d roles, %d of the inspected roles require a secret ID", x.label(), c.Count, withSecret))
+				rolesLower = rolesLower || x.lower("roles")
+				inspected := 0
+				for _, it := range c.Items {
+					if it.Attributes != nil {
+						inspected++
+					}
+				}
+				approle = append(approle, fmt.Sprintf("%s: roles: %s, %d of the %s %s a secret ID", x.label(), x.count("roles"), withSecret, Plural(inspected, "inspected role", "inspected roles"), Pick(withSecret, "requires", "require")))
 			}
 		case "userpass":
 			if c := x.collection("users"); c.Count > 0 {
 				nUsers += c.Count
-				userpass = append(userpass, fmt.Sprintf("%s: %d users%s", x.label(), c.Count, lowerBound(c)))
+				usersLower = usersLower || x.lower("users")
+				userpass = append(userpass, fmt.Sprintf("%s: users: %s", x.label(), x.count("users")))
 			}
 		case "kubernetes":
 			cfg := object(detailConfig(x.m), "config")
-			external = append(external, fmt.Sprintf("%s: Kubernetes auth, host %s, reviewer JWT set=%s, %d roles", x.label(), orUnknown(str(cfg, "kubernetes_host")), triState(cfg, "token_reviewer_jwt_set"), x.collection("roles").Count))
+			external = append(external, fmt.Sprintf("%s: Kubernetes auth, host %s, reviewer JWT set=%s, roles: %s", x.label(), orUnknown(str(cfg, "kubernetes_host")), triState(cfg, "token_reviewer_jwt_set"), x.count("roles")))
 		case "jwt", "oidc":
 			cfg := object(detailConfig(x.m), "config")
 			kind := "JWT validation"
@@ -684,9 +1115,9 @@ func rulesAuth(rep *Report, f *findings) {
 			case str(cfg, "oidc_client_id") != "":
 				kind = "OIDC login with a client secret"
 			}
-			external = append(external, fmt.Sprintf("%s: %s, %d roles", x.label(), kind, x.collection("roles").Count))
+			external = append(external, fmt.Sprintf("%s: %s, roles: %s", x.label(), kind, x.count("roles")))
 			if n := x.collection("cel_roles").Count; n > 0 {
-				cel = append(cel, fmt.Sprintf("%s: %d CEL roles", x.label(), n))
+				cel = append(cel, fmt.Sprintf("%s: %s", x.label(), Plural(n, "CEL role", "CEL roles")))
 			}
 		case "ldap":
 			cfg := object(detailConfig(x.m), "config")
@@ -694,25 +1125,26 @@ func rulesAuth(rep *Report, f *findings) {
 			if _, present := cfg["binddn"]; present {
 				bindDN = fmt.Sprint(str(cfg, "binddn") != "")
 			}
-			external = append(external, fmt.Sprintf("%s: LDAP auth, bind DN configured=%s, %d group mappings, %d user mappings", x.label(), bindDN, x.collection("groups").Count, x.collection("users").Count))
+			external = append(external, fmt.Sprintf("%s: LDAP auth, bind DN configured=%s, group mappings: %s, user mappings: %s", x.label(), bindDN, x.count("groups"), x.count("users")))
 		case "cert":
 			if c := x.collection("certs"); c.Count > 0 {
-				cert = append(cert, fmt.Sprintf("%s: %d trusted certificate entries", x.label(), c.Count))
+				cert = append(cert, fmt.Sprintf("%s: %s", x.label(), Plural(c.Count, "trusted certificate entry", "trusted certificate entries")))
 			}
 		case "token":
 			if c := x.collection("roles"); c.Count > 0 {
-				tokenRoles = append(tokenRoles, fmt.Sprintf("%s: %d token roles", x.label(), c.Count))
+				tokenRoles = append(tokenRoles, fmt.Sprintf("%s: %s", x.label(), Plural(c.Count, "token role", "token roles")))
 			}
 		}
 	}
 	if len(approle) > 0 {
-		f.add("AUTH-001", SeverityWarn, catAuth, fmt.Sprintf("%d AppRole roles: secret IDs must be reissued", nRoles),
+		f.add("AUTH-001", SeverityWarn, catAuth, fmt.Sprintf("%s%s: secret IDs must be reissued", capitalAtLeast(lowerStatus(rolesLower)), Plural(nRoles, "AppRole role", "AppRole roles")),
 			"AppRole secret IDs are stored as hashes and cannot be read back, so they cannot be copied to Vault Enterprise. Role definitions can be copied, and a role ID can be read from the source and set explicitly on the target, which keeps the role ID that clients already have. "+
-				"Every client that logs in with a secret ID needs a new one issued by the target. This tool read neither role IDs nor secret IDs.",
-			"Inventory the consumers of each role and plan how new secret IDs are delivered to them at cutover.", approle)
+				"A client keeps working unchanged only if the value of its current secret ID is known outside OpenBao (to the client or its deployment system) and is registered on the target with the custom-secret-id endpoint of the AppRole method; "+
+				"every other client needs a new secret ID issued by the target. This tool read neither role IDs nor secret IDs.",
+			"Inventory the consumers of each role. Decide per role whether known secret IDs are registered on the target as custom secret IDs or new ones are issued, and plan how new secret IDs are delivered at cutover.", approle)
 	}
 	if len(userpass) > 0 {
-		f.add("AUTH-002", SeverityWarn, catAuth, fmt.Sprintf("%d userpass users: passwords must be reset", nUsers),
+		f.add("AUTH-002", SeverityWarn, catAuth, fmt.Sprintf("%s%s: passwords must be reset", capitalAtLeast(lowerStatus(usersLower)), Plural(nUsers, "userpass user", "userpass users")),
 			"Userpass passwords are stored as hashes and are not returned by the API. Users can be recreated on the target, but each needs a new password.",
 			"Plan a password reset for these users, or use the migration to move them to a central identity provider.", userpass)
 	}
@@ -752,22 +1184,31 @@ func rulesIdentity(rep *Report, f *findings) {
 		aliases += id.EntityAliasCount + id.GroupAliasCount
 		groups += id.GroupCount
 		external += id.ExternalGroupCount
-		if id.EntityCount+id.GroupCount > 0 {
-			ev = append(ev, fmt.Sprintf("namespace %s: %d entities%s, %d entity aliases, %d groups (%d internal, %d external), %d group aliases",
-				displayNS(ns.Path), id.EntityCount, truncatedNote(id.EntitiesTruncated), id.EntityAliasCount, id.GroupCount, id.InternalGroupCount, id.ExternalGroupCount, id.GroupAliasCount))
+		entSt, grpSt := rep.index().collector(ns, "identity.entities"), rep.index().collector(ns, "identity.groups")
+		if ns.Unavailable != "" || ns.NotReached {
+			ev = append(ev, fmt.Sprintf("namespace %s: not collected", displayNS(ns.Path)))
+			continue
+		}
+		if entSt == StatusNotCollected && grpSt == StatusNotCollected {
+			ev = append(ev, fmt.Sprintf("namespace %s: entities and groups were not collected", displayNS(ns.Path)))
+			continue
+		}
+		if id.EntityCount+id.GroupCount > 0 || (entSt != StatusOK && entSt != "") || (grpSt != StatusOK && grpSt != "") {
+			ev = append(ev, fmt.Sprintf("namespace %s: entities: %s, entity aliases: %s, groups: %s (%d internal, %d external), group aliases: %s",
+				displayNS(ns.Path), qualify(id.EntityCount, entSt), qualify(id.EntityAliasCount, entSt), qualify(id.GroupCount, grpSt), id.InternalGroupCount, id.ExternalGroupCount, qualify(id.GroupAliasCount, grpSt))+groupsUnread(id))
 		}
 		for _, a := range id.EntityAliasesByMount {
-			ev = append(ev, fmt.Sprintf("namespace %s: %d entity aliases on %s (accessor %s)", displayNS(ns.Path), a.Count, orUnknown(a.MountPath), a.MountAccessor))
+			ev = append(ev, fmt.Sprintf("namespace %s: %s on %s (accessor %s)", displayNS(ns.Path), Plural(a.Count, "entity alias", "entity aliases"), orUnknown(a.MountPath), a.MountAccessor))
 		}
 		for _, a := range id.GroupAliasesByMount {
-			ev = append(ev, fmt.Sprintf("namespace %s: %d group aliases on %s (accessor %s)", displayNS(ns.Path), a.Count, orUnknown(a.MountPath), a.MountAccessor))
+			ev = append(ev, fmt.Sprintf("namespace %s: %s on %s (accessor %s)", displayNS(ns.Path), Plural(a.Count, "group alias", "group aliases"), orUnknown(a.MountPath), a.MountAccessor))
 		}
 		if c := id.OIDC.Clients; c != nil && c.Count > 0 {
 			providers := 0
 			if id.OIDC.Providers != nil {
 				providers = id.OIDC.Providers.Count
 			}
-			oidc = append(oidc, fmt.Sprintf("namespace %s: %d OIDC clients, %d providers", displayNS(ns.Path), c.Count, providers))
+			oidc = append(oidc, fmt.Sprintf("namespace %s: %s, %s", displayNS(ns.Path), Plural(c.Count, "OIDC client", "OIDC clients"), Plural(providers, "provider", "providers")))
 		}
 		if m := id.MFA.Methods; m != nil && m.Count > 0 {
 			types := map[string]int{}
@@ -782,19 +1223,25 @@ func rulesIdentity(rep *Report, f *findings) {
 			if id.MFA.Enforcements != nil {
 				enf = id.MFA.Enforcements.Count
 			}
-			mfa = append(mfa, fmt.Sprintf("namespace %s: MFA methods: %s; %d login enforcements", displayNS(ns.Path), strings.Join(parts, ", "), enf))
+			mfa = append(mfa, fmt.Sprintf("namespace %s: MFA methods: %s; %s", displayNS(ns.Path), strings.Join(parts, ", "), Plural(enf, "login enforcement", "login enforcements")))
 		}
 	}
 	if entities+groups > 0 {
-		f.add("ID-001", SeverityWarn, catIdentity, fmt.Sprintf("%d entities, %d groups and %d aliases must be re-mapped to new mount accessors", entities, groups, aliases),
+		idCounts := fmt.Sprintf("%s, %s and %s", Plural(entities, "entity", "entities"), Plural(groups, "group", "groups"), Plural(aliases, "alias", "aliases"))
+		idTitle := idCounts + " must be re-mapped to new mount accessors"
+		if rep.index().inventory("entities") != StatusOK || rep.index().inventory("groups") != StatusOK {
+			idTitle = fmt.Sprintf("At least %s (lower bounds: %s) must be re-mapped to new mount accessors", idCounts, rep.index().why())
+		}
+		f.add("ID-001", SeverityWarn, catIdentity, idTitle,
 			"Entity aliases and group aliases point at auth mounts through the mount accessor. Accessors are generated when a mount is created, so the auth mounts on Vault Enterprise will have different accessors and every alias has to be recreated against the new one. "+
-				"Entity and group IDs are also generated; verify whether the target API lets you set them, and otherwise expect new IDs. Entities that are not recreated in advance are created implicitly at first login, without the policies and metadata attached to the old entity.",
+				"Entity and group IDs are also generated. Expect new IDs on the target: a create request that names an unknown ID was rejected by a Vault 2.2.2 community server when this was checked (verify for the target version). Entities that are not recreated in advance are created implicitly at first login, without the policies and metadata attached to the old entity.",
 			"Build an accessor mapping (old accessor to mount path to new accessor) and migrate entities, groups and aliases with it. Check systems that store entity IDs.", ev)
 	}
 	if len(oidc) > 0 {
 		f.add("ID-002", SeverityWarn, catIdentity, "The built-in OIDC provider has client applications",
-			"Applications use this cluster as their OIDC identity provider. Client IDs and client secrets are generated by the server, the signing keys cannot be exported, and the issuer URL contains the cluster address. "+
-				"Each relying party will need new client credentials and the issuer URL of the target. This tool listed the clients but did not read their secrets.",
+			"Applications use this cluster as their OIDC identity provider. Client IDs and client secrets are generated by the server, and the signing keys cannot be exported, so each relying party will need new client credentials, and tokens are signed with new keys. "+
+				"The issuer URL is built from the cluster address and the provider name; it stays the same only if the target is reached under the same address or the provider's issuer setting is set to the old value (verify on the target version). "+
+				"This tool listed the clients but did not read their secrets.",
 			"Inventory the relying parties and plan their reconfiguration at cutover.", oidc)
 	}
 	if len(mfa) > 0 {
@@ -805,49 +1252,94 @@ func rulesIdentity(rep *Report, f *findings) {
 }
 
 func rulesPolicies(rep *Report, f *findings) {
-	total, sudo, templ, deny, pw, unread := 0, 0, 0, 0, 0, 0
-	var ev, baoOnly, ids, accessors []string
+	// The headline counts the policies a migration has to recreate. The
+	// analysis figures (path rules, sudo, templating, deny) are counted over
+	// exactly that set, so that they can be read next to the headline; the
+	// built-in policies and the policies of the token used for this run are
+	// stated separately.
+	sudo, templ, deny, pw, read, unread := 0, 0, 0, 0, 0, 0
+	migratable, builtin, total := 0, 0, 0
+	var ev, baoOnly, ids, accessors, own []string
 	for _, ns := range rep.Namespaces {
+		if ns.Unavailable != "" || ns.NotReached {
+			ev = append(ev, fmt.Sprintf("namespace %s: not collected", displayNS(ns.Path)))
+			continue
+		}
 		pw += len(ns.PasswordPolicies)
-		nsSudo, nsPaths := 0, 0
+		pc := countPolicies(rep, ns)
+		ownSet := set(pc.own...)
+		nsSudo, nsPaths, nsUnread := 0, 0, 0
 		for _, p := range ns.Policies {
 			total++
+			counted := p.Name != "root" && p.Name != "default" && !ownSet[p.Name]
 			a := p.Analysis
 			if a == nil {
-				unread++
+				if counted {
+					unread++
+					nsUnread++
+				}
 				continue
 			}
-			nsPaths += a.PathCount
-			if a.GrantsSudo {
-				sudo++
-				nsSudo++
-			}
-			if a.UsesTemplating {
-				templ++
-			}
-			if a.UsesDeny {
-				deny++
-			}
 			where := fmt.Sprintf("namespace %s, policy %q", displayNS(ns.Path), p.Name)
-			if len(a.OpenBaoOnlySyntax) > 0 {
-				baoOnly = append(baoOnly, where+": "+strings.Join(a.OpenBaoOnlySyntax, ", "))
-			}
-			if a.ReferencesAccessors {
-				accessors = append(accessors, where)
+			if counted {
+				read++
+				nsPaths += a.PathCount
+				if a.GrantsSudo {
+					sudo++
+					nsSudo++
+				}
+				if a.UsesTemplating {
+					templ++
+				}
+				if a.UsesDeny {
+					deny++
+				}
+				if len(a.OpenBaoOnlySyntax) > 0 {
+					baoOnly = append(baoOnly, where+": "+strings.Join(a.OpenBaoOnlySyntax, ", "))
+				}
+				if a.ReferencesAccessors {
+					accessors = append(accessors, where)
+				}
 			}
 			// The built-in default policy templates on the entity ID only to
 			// let a token look up its own entity, which needs no attention.
-			if a.ReferencesEntityID && p.Name != "default" {
+			if counted && a.ReferencesEntityID {
 				ids = append(ids, where)
 			}
 		}
-		if len(ns.Policies) > 0 {
-			ev = append(ev, fmt.Sprintf("namespace %s: %d ACL policies, %d path rules, %d policies grant sudo, %d password policies", displayNS(ns.Path), len(ns.Policies), nsPaths, nsSudo, len(ns.PasswordPolicies)))
+		migratable += pc.migratable
+		builtin += pc.builtin
+		own = append(own, pc.own...)
+		aclSt, pwSt := rep.index().collector(ns, "policies.acl"), rep.index().collector(ns, "policies.password")
+		if len(ns.Policies) > 0 || (aclSt != StatusOK && aclSt != "") {
+			line := fmt.Sprintf("namespace %s: ACL policies to recreate: %s", displayNS(ns.Path), qualify(pc.migratable, aclSt))
+			if pc.migratable > 0 {
+				line += fmt.Sprintf(" (%s in the ones that were read, %s sudo", Plural(nsPaths, "path rule", "path rules"), Plural(nsSudo, "grants", "grant"))
+				if nsUnread > 0 {
+					line += fmt.Sprintf("; %s not read", Plural(nsUnread, "was", "were"))
+				}
+				line += ")"
+			}
+			ev = append(ev, line+", password policies: "+qualify(len(ns.PasswordPolicies), pwSt))
 		}
 	}
 	if total > 0 {
-		ev = append([]string{fmt.Sprintf("totals: %d use identity templating, %d grant sudo, %d use deny, %d could not be read", templ, sudo, deny, unread)}, ev...)
-		f.add("POL-001", SeverityInfo, catPolicies, fmt.Sprintf("%d ACL policies and %d password policies to recreate", total, pw),
+		analysis := fmt.Sprintf("of the %s to recreate, %s read: %s identity templating, %s sudo, %s deny",
+			Plural(migratable, "ACL policy", "ACL policies"), Plural(read, "was", "were"), Plural(templ, "uses", "use"), Plural(sudo, "grants", "grant"), Plural(deny, "uses", "use"))
+		if unread > 0 {
+			analysis += fmt.Sprintf("; %s listed by name only and not analysed (-max-detail-reads, or the read failed)", Plural(unread, "was", "were"))
+		}
+		ev = append([]string{
+			fmt.Sprintf("not counted here: %s (\"root\" and \"default\" exist in every namespace of the target already) and %s of the token used for this run (%s), which %s only for discovery",
+				Plural(builtin, "built-in policy", "built-in policies"), Plural(len(own), "policy", "policies"), orWordList(own), Pick(len(own), "exists", "exist")),
+			analysis,
+		}, ev...)
+		polCounts := fmt.Sprintf("%s and %s", Plural(migratable, "ACL policy", "ACL policies"), Plural(pw, "password policy", "password policies"))
+		polTitle := polCounts + " to recreate"
+		if rep.index().inventory("acl_policies") != StatusOK || rep.index().inventory("password_policies") != StatusOK {
+			polTitle = fmt.Sprintf("At least %s to recreate (lower bounds: %s)", polCounts, rep.index().why())
+		}
+		f.add("POL-001", SeverityInfo, catPolicies, polTitle,
 			"ACL policies are text and can be copied through the API. The built-in \"root\" and \"default\" policies exist on the target already; compare the source \"default\" policy with the target's instead of overwriting it blindly. "+
 				"The analysis figures come from a text scan of the policies, not from evaluating them.",
 			"Copy policies per namespace, then test representative tokens against the target.", ev)
@@ -866,7 +1358,7 @@ func rulesPolicies(rep *Report, f *findings) {
 	if len(ids) > 0 {
 		f.add("POL-004", SeverityWarn, catPolicies, "Policies build paths from entity or group IDs",
 			"These policies use identity templates that insert an entity ID or group ID into a path. The templates are resolved at request time, so the policies themselves work unchanged, but on the target they resolve to the IDs of the target cluster. "+
-				"Data stored under paths that contain an ID from the source (for example a KV folder per entity ID) will not be found there unless it is moved to paths with the new IDs, or the IDs are preserved; verify whether the target API lets you set them.",
+				"Data stored under paths that contain an ID from the source (for example a KV folder per entity ID) will not be found there unless it is moved to paths with the new IDs. Do not plan on preserving the IDs: a create request that names an unknown ID was rejected by a Vault 2.2.2 community server when this was checked (verify for the target version).",
 			"Find the paths these templates protect and include re-keying of that data in the migration plan.", ids)
 	}
 }
@@ -881,7 +1373,7 @@ func rulesGovernance(rep *Report, f *findings) {
 		ev = append(ev, fmt.Sprintf("server setting unsafe_allow_api_audit_creation=%t", v))
 	}
 	if len(c.AuditDevices) > 0 {
-		f.add("GOV-001", SeverityInfo, catGovernance, fmt.Sprintf("%d audit devices to recreate", len(c.AuditDevices)),
+		f.add("GOV-001", SeverityInfo, catGovernance, Plural(len(c.AuditDevices), "audit device", "audit devices")+" to recreate",
 			"Audit devices are recreated on the target. Recent OpenBao versions define audit devices in the server configuration file and refuse to create them through the API unless explicitly allowed, whereas Vault enables them through the sys/audit API; the operational procedure therefore changes. "+
 				"Each audit device hashes sensitive values with its own salt, so hashed values in OpenBao audit logs cannot be correlated with those in Vault audit logs.",
 			"Design audit devices for the target, and retain the OpenBao audit logs according to your retention policy.", ev)
@@ -896,7 +1388,15 @@ func rulesGovernance(rep *Report, f *findings) {
 		for _, quota := range c.RateLimitQuotas {
 			q = append(q, fmt.Sprintf("quota %q: rate %v per %vs on path %q", str(quota, "name"), quota["rate"], quota["interval"], str(quota, "path")))
 		}
-		f.add("GOV-002", SeverityInfo, catGovernance, fmt.Sprintf("%d rate-limit quotas to recreate", len(c.RateLimitQuotas)),
+		quotaCount := c.RateLimitQuotaCount
+		if quotaCount < len(c.RateLimitQuotas) {
+			quotaCount = len(c.RateLimitQuotas)
+		}
+		if quotaCount > len(c.RateLimitQuotas) {
+			more := quotaCount - len(c.RateLimitQuotas)
+			q = append(q, fmt.Sprintf("%s counted but not read (-max-detail-reads)", Plural(more, "further quota was", "further quotas were")))
+		}
+		f.add("GOV-002", SeverityInfo, catGovernance, fmt.Sprintf("%s%s to recreate", capitalAtLeast(rep.index().inventory("rate_limit_quotas")), Plural(quotaCount, "rate-limit quota", "rate-limit quotas")),
 			"Rate-limit quotas are configuration and can be recreated on the target. Quotas bound to a namespace or mount path must be created after those exist. Vault Enterprise additionally offers lease-count quotas.",
 			"Recreate the quotas and review them against the capacity of the target.", q)
 	}
@@ -909,8 +1409,18 @@ func rulesGovernance(rep *Report, f *findings) {
 }
 
 func rulesClients(rep *Report, f *findings) {
+	// What the text says the server offers depends on its version: the
+	// "scan" operation was observed from OpenBao 2.2 and is absent in 2.0
+	// and 2.1; list pagination was observed on all tested versions.
+	scan := "recursive listing with \"scan\" (observed from OpenBao 2.2; this server's version could not be determined)"
+	switch v := parseServerVersion(rep.Cluster.Version); {
+	case v.atLeast(2, 2):
+		scan = "recursive listing with \"scan\" (observed on OpenBao 2.2 and later, which includes this server)"
+	case v.known:
+		scan = "in OpenBao 2.2 and later, recursive listing with \"scan\" (this server is older and does not offer it)"
+	}
 	f.add("CLIENT-001", SeverityInfo, catClients, "Client use of OpenBao-only API features cannot be seen from the server",
-		"OpenBao has API behaviour that, to our knowledge, Vault does not share, for example list pagination with the \"limit\" and \"after\" parameters and recursive listing with \"scan\" (both observed on OpenBao 2.x while building this tool), "+
+		"OpenBao has API behaviour that, to our knowledge, Vault does not share, for example list pagination with the \"limit\" and \"after\" parameters (observed on OpenBao 2.0 to 2.7) and "+scan+", "+
 			"and features described in OpenBao release notes such as inline authentication (verify). Applications and automation that rely on them, that use the bao command-line tool, or that read BAO_* environment variables need review. "+
 			"This tool inspects server configuration and cannot tell which clients use these features.",
 		"Review client code and automation for OpenBao-specific usage. The source audit log shows request paths and parameters and is the best evidence.",
@@ -925,15 +1435,23 @@ func rulesCoverage(rep *Report, f *findings) {
 			if e.Mount != "" {
 				where += ", mount " + e.Mount + "/"
 			}
-			gaps = append(gaps, fmt.Sprintf("%s [%s] (namespace %s): %s", e.Collector, e.Status, where, strings.Join(e.Reasons, "; ")))
+			gaps = append(gaps, fmt.Sprintf("%s [%s] (namespace %s): %s", e.Collector, e.Status, where, strings.Join(append(append([]string{}, e.Reasons...), e.Limits...), "; ")))
 		}
 	}
+	// The title counts collectors; the line that says the run stopped early
+	// is evidence, not a collector.
+	nGaps := len(gaps)
 	if rep.Coverage.Aborted != "" {
 		gaps = append([]string{rep.Coverage.Aborted}, gaps...)
 	}
 	if len(gaps) > 0 {
-		f.add("COV-001", SeverityWarn, catCoverage, fmt.Sprintf("%d collectors did not fully complete", len(gaps)),
-			"Some information could not be read, usually because the token's policy does not allow it or the server does not support the path. Findings are only derived from what was collected, so the absence of a finding in an affected area does not mean there is nothing to find.",
+		covTitle := fmt.Sprintf("%s did not fully complete", Plural(nGaps, "collector", "collectors"))
+		if nGaps == 0 {
+			covTitle = "The run stopped early"
+		}
+		f.add("COV-001", SeverityWarn, catCoverage, covTitle,
+			"Some information could not be read or was cut short: the token's policy does not allow it, the server does not support the path, an area was skipped with -skip, a limit such as -max-list was reached, or the run stopped early. "+
+				"Findings are only derived from what was collected, so the absence of a finding in an affected area does not mean there is nothing to find, and counts from a PARTIAL collector are lower bounds.",
 			"Review the coverage section. Where a mount is reported with \"permission denied\", generate the policy again from the current mount tables with \"bao-discovery -generate-policy\", create a new token from it and rerun. "+
 				"For gaps outside mounts, compare the token's policy with policies/bao-discovery.hcl.", gaps)
 	}
@@ -962,7 +1480,14 @@ func Summarize(rep *Report) Summary {
 		AuthMountsByType:   map[string]int{},
 		FindingsBySeverity: map[string]int{SeverityBlocker: 0, SeverityWarn: 0, SeverityInfo: 0},
 	}
+	rep.cov = indexCoverage(rep)
 	inv := s.Inventory
+	// The headline items always exist, so that each of them has a status
+	// even when its count is zero because nothing could be read.
+	for _, key := range []string{"secret_mounts", "auth_mounts", "acl_policies", "password_policies", "entities", "entity_aliases",
+		"groups", "group_aliases", "leases_counted", "kv_secrets", "kv_versions", "external_plugins_in_catalog"} {
+		inv[key] = 0
+	}
 	inv["namespaces"] = len(rep.Namespaces)
 	inv["audit_devices"] = len(rep.Cluster.AuditDevices)
 	inv["rate_limit_quotas"] = len(rep.Cluster.RateLimitQuotas)
@@ -971,8 +1496,23 @@ func Summarize(rep *Report) Summary {
 			inv["external_plugins_in_catalog"]++
 		}
 	}
+	// Every collection a known mount type can have gets an inventory row,
+	// so that a skipped or unreadable area shows NOT COLLECTED instead of
+	// silently losing its rows.
 	for _, ns := range rep.Namespaces {
-		inv["acl_policies"] += len(ns.Policies)
+		for _, m := range ns.AuthMounts {
+			for _, name := range mountCollections["auth."+baseType(m.Type)] {
+				inv["auth_"+name] += 0
+			}
+		}
+		for _, m := range ns.SecretMounts {
+			for _, name := range mountCollections["secrets."+m.Type] {
+				inv[m.Type+"_"+name] += 0
+			}
+		}
+	}
+	for _, ns := range rep.Namespaces {
+		inv["acl_policies"] += countPolicies(rep, ns).migratable
 		inv["password_policies"] += len(ns.PasswordPolicies)
 		inv["entities"] += ns.Identity.EntityCount
 		inv["entity_aliases"] += ns.Identity.EntityAliasCount
@@ -1005,6 +1545,11 @@ func Summarize(rep *Report) Summary {
 				inv[m.Type+"_"+name] += c.Count
 			}
 		}
+	}
+
+	s.InventoryStatus = map[string]string{}
+	for key := range inv {
+		s.InventoryStatus[key] = rep.cov.inventory(key)
 	}
 
 	by := map[string]*CategorySummary{}
@@ -1078,3 +1623,178 @@ func coverageOK(rep *Report, collector string) bool {
 	}
 	return seen
 }
+
+// capitalAtLeast is atLeast for the start of a title.
+func capitalAtLeast(status string) string {
+	if atLeast(status) != "" {
+		return "At least "
+	}
+	return ""
+}
+
+// orUnknownValue renders a loosely typed attribute, or "unknown" when it is
+// missing.
+func orUnknownValue(v any) string {
+	if v == nil {
+		return "unknown"
+	}
+	return fmt.Sprint(v)
+}
+
+func orWordList(names []string) string {
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
+}
+
+// policyCount splits the ACL policies of a namespace into those that a
+// migration has to recreate and those it does not.
+type policyCount struct {
+	migratable int      // policies written by the cluster's administrators
+	builtin    int      // "root" and "default", which every namespace has
+	own        []string // policies attached to the token used for this run
+}
+
+// countPolicies classifies the ACL policies of a namespace. The built-in
+// "root" and "default" policies exist on the target already, and the
+// policies of the discovery token (in the namespace the run started in)
+// exist only so that this tool can run; neither kind is something "to
+// recreate", so they are counted separately.
+func countPolicies(rep *Report, ns *Namespace) policyCount {
+	var pc policyCount
+	tokenPolicies := map[string]bool{}
+	if displayNS(ns.Path) == displayNS(rep.Options.StartNamespace) {
+		for _, name := range rep.Target.Token.Policies {
+			tokenPolicies[name] = true
+		}
+	}
+	for _, p := range ns.Policies {
+		switch {
+		case p.Name == "root" || p.Name == "default":
+			pc.builtin++
+		case tokenPolicies[p.Name]:
+			pc.own = append(pc.own, p.Name)
+		default:
+			pc.migratable++
+		}
+	}
+	return pc
+}
+
+// inventorySources names the collectors that feed an inventory item of the
+// summary, for use with coverageIndex.total: the collectors that produce
+// the number, and for numbers from inside mounts the mount-table collector
+// that says which mounts exist.
+func inventorySources(key string) (sources, lists []string) {
+	switch key {
+	case "namespaces":
+		return []string{"namespaces"}, nil
+	case "audit_devices":
+		return []string{"cluster.audit_devices"}, nil
+	case "rate_limit_quotas":
+		return []string{"cluster.rate_limit_quotas"}, nil
+	case "external_plugins_in_catalog":
+		return []string{"cluster.plugin_catalog"}, nil
+	case "acl_policies":
+		return []string{"policies.acl"}, nil
+	case "password_policies":
+		return []string{"policies.password"}, nil
+	case "entities", "entity_aliases":
+		return []string{"identity.entities"}, nil
+	case "groups", "group_aliases":
+		return []string{"identity.groups"}, nil
+	case "leases_counted":
+		return []string{"leases"}, nil
+	case "auth_mounts":
+		return []string{"mounts.auth"}, nil
+	case "secret_mounts":
+		return []string{"mounts.secrets"}, nil
+	case "kv_secrets", "kv_versions":
+		// "secrets.kv" is the entry a KV mount gets with -skip secrets.
+		return []string{"secrets.kv", "secrets.kv-v1", "secrets.kv-v2"}, []string{"mounts.secrets"}
+	}
+	if strings.HasPrefix(key, "auth_") {
+		name := strings.TrimPrefix(key, "auth_")
+		var out []string
+		for collector, names := range mountCollections {
+			if strings.HasPrefix(collector, "auth.") && contains(names, name) {
+				out = append(out, collector)
+			}
+		}
+		if len(out) == 0 {
+			out = []string{"auth."}
+		}
+		sort.Strings(out)
+		return out, []string{"mounts.auth"}
+	}
+	// "<mount type>_<collection>", for example "database_roles".
+	for mountType := range knownSecretCollectors {
+		if strings.HasPrefix(key, mountType+"_") {
+			return []string{"secrets." + mountType}, []string{"mounts.secrets"}
+		}
+	}
+	return []string{"secrets."}, []string{"mounts.secrets"}
+}
+
+// mountCollections lists, per mount collector, the collections it fills.
+// The summary uses it to give every such collection an inventory row even
+// when the collector did not run.
+var mountCollections = map[string][]string{
+	"auth.approle":       {"roles"},
+	"auth.userpass":      {"users"},
+	"auth.kubernetes":    {"roles"},
+	"auth.jwt":           {"roles", "cel_roles"},
+	"auth.oidc":          {"roles", "cel_roles"},
+	"auth.ldap":          {"groups", "users"},
+	"auth.cert":          {"certs"},
+	"auth.token":         {"roles"},
+	"secrets.transit":    {"keys"},
+	"secrets.pki":        {"issuers", "keys", "roles", "cel_roles", "stored_certificates", "revoked_certificates"},
+	"secrets.database":   {"connections", "roles", "static_roles"},
+	"secrets.ssh":        {"roles", "issuers"},
+	"secrets.totp":       {"keys"},
+	"secrets.kubernetes": {"roles"},
+	"secrets.rabbitmq":   {"roles"},
+	"secrets.ldap":       {"dynamic_roles", "static_roles"},
+	"secrets.openldap":   {"dynamic_roles", "static_roles"},
+}
+
+func contains(list []string, want string) bool {
+	for _, item := range list {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
+// lowerStatus turns "is a lower bound" into a status for capitalAtLeast.
+func lowerStatus(lower bool) string {
+	if lower {
+		return StatusPartial
+	}
+	return StatusOK
+}
+
+// why says in a few words why cluster-wide totals are lower bounds.
+func (c *coverageIndex) why() string {
+	if c.gap {
+		return "namespaces that were not collected are not included"
+	}
+	return "not everything could be collected, see the coverage section"
+}
+
+// groupsUnread says how many groups of a namespace were counted but not
+// read, so that the internal and external figures are not mistaken for a
+// breakdown of all groups.
+func groupsUnread(id *Identity) string {
+	if unread := id.GroupCount - id.InternalGroupCount - id.ExternalGroupCount; unread > 0 {
+		return fmt.Sprintf("; the type of %s is unknown because %s not read", Plural(unread, "group", "groups"), Pick(unread, "it was", "they were"))
+	}
+	return ""
+}
+
+// knownSecretCollectors are the secrets engine types with a type-specific
+// collector, used to map inventory keys back to their collector.
+var knownSecretCollectors = set("transit", "database", "ssh", "totp", "kubernetes", "rabbitmq", "ldap", "openldap", "pki")

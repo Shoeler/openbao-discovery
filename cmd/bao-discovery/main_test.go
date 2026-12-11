@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -412,5 +413,192 @@ func TestAddressHandling(t *testing.T) {
 	t.Setenv("BAO_ADDR", "not a url with LEAKsecret")
 	if code := run([]string{"-output-dir", filepath.Join(t.TempDir(), "x")}, &stdout, &stderr); code != 2 || strings.Contains(stderr.String(), "LEAKsecret") {
 		t.Errorf("an invalid address must be rejected without echoing it: code %d, %s", code, stderr.String())
+	}
+}
+
+func TestTLSVerificationDisabledIsAnnounced(t *testing.T) {
+	const token = "s.a-very-secret-token-value-1234567890"
+	for name, setup := range map[string]func(t *testing.T) []string{
+		"environment": func(t *testing.T) []string { t.Setenv("VAULT_SKIP_VERIFY", "true"); return nil },
+		"flag":        func(t *testing.T) []string { return []string{"-tls-skip-verify"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearEnv(t)
+			srv := minimalServer(t, token)
+			out := filepath.Join(t.TempDir(), "out")
+			t.Setenv("BAO_ADDR", srv.URL)
+			t.Setenv("BAO_TOKEN", token)
+			args := append([]string{"-output-dir", out, "-rate-limit", "0", "-quiet"}, setup(t)...)
+			var stdout, stderr bytes.Buffer
+			if code := run(args, &stdout, &stderr); code != 0 {
+				t.Fatalf("exit code %d: %s", code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "[WARN] TLS certificate verification is DISABLED") {
+				t.Errorf("no warning on stderr: %s", stderr.String())
+			}
+			md, _ := os.ReadFile(filepath.Join(out, "report.md"))
+			log, _ := os.ReadFile(filepath.Join(out, "requests.log"))
+			if !strings.Contains(string(md), "| TLS certificate verification | DISABLED by ") || !strings.Contains(string(log), "# TLS certificate verification was disabled") {
+				t.Error("the disabled verification is missing from report.md or requests.log")
+			}
+		})
+	}
+}
+
+func TestProxyFlagAndNotice(t *testing.T) {
+	clearEnv(t)
+	const token = "s.a-very-secret-token-value-1234567890"
+	srv := minimalServer(t, token)
+	t.Setenv("BAO_ADDR", srv.URL)
+	t.Setenv("BAO_TOKEN", token)
+	// The test server is on a loopback address, for which Go never uses a
+	// proxy; the opt-in itself is tested in internal/bao. Here: the flag
+	// exists, and without a proxy for the address the run says so.
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-output-dir", filepath.Join(t.TempDir(), "out"), "-rate-limit", "0", "-quiet", "-use-env-proxy"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "-use-env-proxy: the environment names no proxy") {
+		t.Errorf("missing notice: %s", stderr.String())
+	}
+}
+
+func TestOutputFilesDoNotFollowSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symbolic links needs a privilege on Windows")
+	}
+	clearEnv(t)
+	const token = "s.a-very-secret-token-value-1234567890"
+	srv := minimalServer(t, token)
+	t.Setenv("BAO_ADDR", srv.URL)
+	t.Setenv("BAO_TOKEN", token)
+	for _, name := range []string{"report.json", "report.md", "requests.log"} {
+		base := t.TempDir()
+		out := filepath.Join(base, "out")
+		if err := os.Mkdir(out, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		victim := filepath.Join(base, "victim")
+		if err := os.WriteFile(victim, []byte("precious"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victim, filepath.Join(out, name)); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-output-dir", out, "-rate-limit", "0", "-quiet"}, &stdout, &stderr)
+		if got, _ := os.ReadFile(victim); string(got) != "precious" {
+			t.Errorf("%s: the target of the symbolic link was overwritten", name)
+		}
+		if code != 1 || !strings.Contains(stderr.String(), "symbolic link") {
+			t.Errorf("%s: want exit 1 with an explanation, got %d: %s", name, code, stderr.String())
+		}
+	}
+	// The default location is refused when its parent is writable by others.
+	work := t.TempDir()
+	t.Chdir(work)
+	os.Mkdir("bao-discovery-output", 0o777)
+	os.Chmod("bao-discovery-output", 0o777)
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-rate-limit", "0", "-quiet"}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "writable by other users") {
+		t.Errorf("a world-writable default parent must be refused, got %d: %s", code, stderr.String())
+	}
+}
+
+func TestConsoleOutputHasNoControlCharacters(t *testing.T) {
+	clearEnv(t)
+	const token = "s.a-very-secret-token-value-1234567890"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sys/health":
+			fmt.Fprint(w, `{"initialized":true,"sealed":false,"version":"2.7.3\u001b[31m","cluster_name":"evil\u001b[2J"}`)
+		case "/v1/auth/token/lookup-self":
+			fmt.Fprint(w, `{"data":{"policies":["p\u001b[0m"]}}`)
+		case "/v1/sys/mounts":
+			fmt.Fprint(w, `{"data":{"kv\u001b[5m/":{"type":"kv","description":"d\u0007\u001b]0;owned\u0007","options":{"version":"1"}}}}`)
+		default:
+			w.WriteHeader(400)
+			fmt.Fprint(w, `{"errors":["bad \u001b[2J request"]}`)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("BAO_ADDR", srv.URL)
+	t.Setenv("BAO_TOKEN", token)
+	out := filepath.Join(t.TempDir(), "out")
+	var stdout, stderr bytes.Buffer
+	run([]string{"-output-dir", out, "-rate-limit", "0"}, &stdout, &stderr)
+	files := map[string][]byte{"stdout": stdout.Bytes(), "stderr": stderr.Bytes()}
+	for _, name := range []string{"report.md", "requests.log", "report.json"} {
+		files[name], _ = os.ReadFile(filepath.Join(out, name))
+	}
+	for name, data := range files {
+		if len(data) == 0 {
+			t.Errorf("%s is empty", name)
+		}
+		if bytes.ContainsAny(data, "\x1b\x07") || bytes.Contains(data, []byte(`\u001b`)) {
+			t.Errorf("%s contains terminal control characters", name)
+		}
+	}
+}
+
+func TestMissingNamespaceIsNamedAsPossibleCause(t *testing.T) {
+	clearEnv(t)
+	const token = "s.a-very-secret-token-value-1234567890"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sys/health" {
+			fmt.Fprint(w, `{"initialized":true,"sealed":false,"version":"2.7.3"}`)
+			return
+		}
+		w.WriteHeader(403)
+		fmt.Fprint(w, `{"errors":["permission denied"]}`)
+	}))
+	defer srv.Close()
+	t.Setenv("BAO_ADDR", srv.URL)
+	t.Setenv("BAO_TOKEN", token)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-output-dir", filepath.Join(t.TempDir(), "out"), "-rate-limit", "0", "-quiet", "-namespace", "does-not-exist"}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), `namespace "does-not-exist"`) || !strings.Contains(stderr.String(), "does not exist") {
+		t.Errorf("want exit 1 naming the namespace as a possible cause, got %d: %s", code, stderr.String())
+	}
+}
+
+// TestNumericFlagsAreValidated: a negative rate limit or duration is a
+// usage error, not a silently different run.
+func TestNumericFlagsAreValidated(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("BAO_ADDR", "http://127.0.0.1:1")
+	t.Setenv("BAO_TOKEN", "some-token")
+	for _, args := range [][]string{
+		{"-rate-limit", "-1"}, {"-max-duration", "-2s"}, {"-max-list", "0"}, {"-max-detail-reads", "-5"},
+		{"-max-kv-secrets", "0"}, {"-max-lease-requests", "0"}, {"-timeout", "0s"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), args[0]) {
+			t.Errorf("%v: exit code %d, stderr %q; want 2 and a message naming the flag", args, code, stderr.String())
+		}
+	}
+}
+
+// TestVersionDefaultsToDev: a build without the Makefile's version stamp
+// must not claim a release number.
+func TestVersionDefaultsToDev(t *testing.T) {
+	if !strings.HasPrefix(version, "dev") {
+		t.Errorf("version of an unstamped build = %q, want it to start with \"dev\"", version)
+	}
+}
+
+// TestStoppedRunDoesNotSayFinished: a run that reached -max-duration exits
+// with 3, names the limit in plain words and does not print "finished".
+func TestStoppedRunDoesNotSayFinished(t *testing.T) {
+	clearEnv(t)
+	srv := minimalServer(t, "right-token")
+	t.Setenv("BAO_ADDR", srv.URL)
+	t.Setenv("BAO_TOKEN", "right-token")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-output-dir", filepath.Join(t.TempDir(), "out"), "-quiet", "-rate-limit", "2", "-max-duration", "1200ms"}, &stdout, &stderr)
+	out := stdout.String()
+	if code != 3 || strings.Contains(out, "Discovery finished.") || !strings.Contains(out, "Discovery stopped early") ||
+		!strings.Contains(out, "-max-duration (1.2s) was reached") || strings.Contains(out, "context deadline exceeded") {
+		t.Errorf("exit code %d, output:\n%s\n%s", code, out, stderr.String())
 	}
 }
