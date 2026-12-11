@@ -1,0 +1,30 @@
+# kind cluster definition for the bao-discovery test lab.
+#
+# This file is a template: lab/up.sh replaces __LAB_PORT__ with the host port
+# chosen through the LAB_PORT environment variable (default 8200) and
+# __KIND_NODE_IMAGE__ with the image pinned in lab/versions.env, then passes
+# the result to "kind create cluster".
+#
+# How the OpenBao API reaches the host:
+#
+#   host 127.0.0.1:__LAB_PORT__
+#     -> kind node container port 30820      (extraPortMappings, below)
+#     -> NodePort service "openbao-active"   (lab/openbao-values.yaml)
+#     -> port 8200 of the current Raft leader pod
+#
+# The mapping is part of the node container itself, so it survives terminal
+# sessions and does not depend on a background "kubectl port-forward" process.
+# It is bound to 127.0.0.1 only; the lab is never reachable from the network.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: bao-discovery-lab
+nodes:
+  # A single Kubernetes node is enough: the three OpenBao replicas still form
+  # a real three-member Raft cluster, they simply share one node.
+  - role: control-plane
+    image: __KIND_NODE_IMAGE__
+    extraPortMappings:
+      - containerPort: 30820
+        hostPort: __LAB_PORT__
+        listenAddress: "127.0.0.1"
+        protocol: TCP

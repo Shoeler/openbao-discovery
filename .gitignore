@@ -1,0 +1,23 @@
+# Build output
+/bin/
+*.test
+*.out
+coverage.*
+
+# Customer bundles built by 'make customer-bundle'
+/dist/
+
+# Test lab: generated credentials (unseal keys, root token, discovery token,
+# kubeconfig) and discovery reports produced against the lab.
+# Never commit these.
+/lab/.state/
+/lab/output/
+
+# Default output directory of bao-discovery when run from the repository.
+/bao-discovery-output/
+
+# Editors and operating system files
+.DS_Store
+.idea/
+.vscode/
+*.swp

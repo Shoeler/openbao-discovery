@@ -1,0 +1,106 @@
+# Helm values for the OpenBao release in the bao-discovery test lab.
+#
+# Chart:   openbao (https://openbao.github.io/openbao-helm), version pinned in
+#          lab/versions.env
+# Applied: by lab/up.sh, which also passes --set server.image.tag=<pinned tag>
+#
+# The goal is a topology that resembles a small production deployment: three
+# replicas in HA mode with integrated Raft storage and Shamir unseal keys.
+# TLS is disabled because the API is only ever published on 127.0.0.1.
+
+global:
+  # Plain HTTP inside the lab. Never do this outside a throwaway environment.
+  tlsDisable: true
+
+# The agent injector is not needed to exercise discovery.
+injector:
+  enabled: false
+
+server:
+  image:
+    registry: quay.io
+    repository: openbao/openbao
+    # tag is supplied by lab/up.sh from lab/versions.env.
+
+  # Start all three pods at once. With the default (OrderedReady) Kubernetes
+  # would wait for openbao-0 to be unsealed before even creating openbao-1.
+  podManagementPolicy: Parallel
+
+  # The chart's default anti-affinity rule demands one Kubernetes node per
+  # replica. The lab has a single kind node, so the rule is removed.
+  affinity: ""
+
+  # Small persistent volumes, provisioned by kind's built-in local-path
+  # storage class.
+  dataStorage:
+    enabled: true
+    size: 1Gi
+
+  # A second small volume per pod, mounted at /openbao/audit, for the
+  # file audit device declared in the server configuration below.
+  auditStorage:
+    enabled: true
+    size: 1Gi
+
+  # Modest requests so that the lab fits into a default podman machine or
+  # Docker Desktop VM next to PostgreSQL and the Kubernetes control plane.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+
+  service:
+    # NodePort services let the kind port mapping (lab/kind-config.yaml.tmpl)
+    # reach OpenBao without a port-forward process.
+    type: NodePort
+    # "openbao-active" always selects the current Raft leader. This is the
+    # service published on the host; 30820 must match the kind port mapping.
+    activeNodePort: 30820
+    # The other two services are not mapped to the host. Their node ports are
+    # fixed only so that repeated installs are deterministic.
+    nodePort: 30821
+    standbyNodePort: 30822
+
+  ha:
+    enabled: true
+    replicas: 3
+    raft:
+      enabled: true
+      # Use the pod name (openbao-0, openbao-1, openbao-2) as the Raft node ID.
+      setNodeId: true
+      config: |
+        ui = true
+
+        listener "tcp" {
+          tls_disable     = 1
+          address         = "[::]:8200"
+          cluster_address = "[::]:8201"
+        }
+
+        storage "raft" {
+          path = "/openbao/data"
+        }
+
+        # Labels each pod with its role (active or standby), which is what
+        # the "openbao-active" service selects on.
+        service_registration "kubernetes" {}
+
+        # Audit devices. OpenBao 2.7.3 does not accept audit devices through
+        # the API (POST sys/audit/...); they are declared here, in the server
+        # configuration. This differs from HashiCorp Vault, where audit
+        # devices are enabled through the API, and is therefore something a
+        # migration has to translate by hand.
+        audit "file" "stdout" {
+          description = "Lab audit device: JSON audit log on the container's standard output."
+          options {
+            file_path = "stdout"
+          }
+        }
+
+        audit "file" "audit-file" {
+          description = "Lab audit device: JSON audit log in a file on the audit volume."
+          options {
+            file_path = "/openbao/audit/audit.log"
+            mode      = "0600"
+          }
+        }

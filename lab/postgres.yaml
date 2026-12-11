@@ -1,0 +1,115 @@
+# A deliberately small PostgreSQL instance for the bao-discovery test lab.
+#
+# It exists only so that the OpenBao database secrets engine has a real
+# connection to verify, real dynamic users to create, and a real static role
+# to rotate. Data lives in an emptyDir volume and disappears with the pod.
+#
+# Every credential in this file is an obviously fake, lab-only value. The same
+# values are the defaults of the seeder flags (-postgres-admin-user and
+# -postgres-admin-password in cmd/bao-seed); change both places together.
+#
+# lab/up.sh replaces __POSTGRES_IMAGE__ with the image pinned in
+# lab/versions.env before applying this manifest.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lab-postgres
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres-admin
+  namespace: lab-postgres
+type: Opaque
+stringData:
+  POSTGRES_USER: bao_admin
+  POSTGRES_PASSWORD: lab-only-not-a-real-password
+  POSTGRES_DB: labdb
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: lab-postgres
+data:
+  # Runs once, when the database directory is first initialized.
+  # The two login roles are the pre-existing accounts that OpenBao static
+  # roles take over; OpenBao rotates their passwords as soon as it adopts them.
+  10-lab-schema.sql: |
+    CREATE TABLE IF NOT EXISTS lab_orders (
+      id         serial PRIMARY KEY,
+      customer   text NOT NULL,
+      amount_eur numeric(10,2) NOT NULL
+    );
+    INSERT INTO lab_orders (customer, amount_eur) VALUES
+      ('Example Customer GmbH', 120.50),
+      ('Fictional Industries Ltd', 87.00);
+    CREATE ROLE svc_reporting_static LOGIN PASSWORD 'initial-password-rotated-by-openbao';
+    CREATE ROLE svc_billing_static   LOGIN PASSWORD 'initial-password-rotated-by-openbao';
+    GRANT SELECT ON ALL TABLES IN SCHEMA public TO svc_reporting_static, svc_billing_static;
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: lab-postgres
+  labels:
+    app: postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: __POSTGRES_IMAGE__
+          envFrom:
+            - secretRef:
+                name: postgres-admin
+          env:
+            # Keep the data files in a subdirectory of the volume, as the
+            # official image recommends for mounted volumes.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "bao_admin", "-d", "labdb"]
+            initialDelaySeconds: 3
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: init
+          configMap:
+            name: postgres-init
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: lab-postgres
+spec:
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
