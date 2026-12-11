@@ -28,7 +28,7 @@ Output, under `dist/` (ignored by git):
 | Path | Purpose |
 |---|---|
 | `bao-discovery-<version>/` | The staged bundle. Look through it before sending. |
-| `bao-discovery-<version>.tar.gz` | The archive to send. |
+| `bao-discovery-<version>.tar.gz` | The archive to send. Its entries are recorded as owned by uid 0 and gid 0 with no user or group name, so the account that built it is not disclosed. |
 | `bao-discovery-<version>.tar.gz.sha256` | Checksum of the archive. Send it through a second channel if you can. |
 
 ## What goes in

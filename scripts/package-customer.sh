@@ -222,8 +222,27 @@ step "Writing manifest and archive"
   done > MANIFEST.sha256
 )
 
+# The archive must not carry the user and group names of whoever built it:
+# they are of no use to the customer and disclose a local account name. Every
+# entry is recorded as owned by uid 0 and gid 0, with no names. The option
+# spelling differs between bsdtar (macOS) and GNU tar (most Linux systems).
+case "$(tar --version 2>/dev/null)" in
+  *bsdtar*)   TAR_OWNER_FLAGS="--uid 0 --gid 0 --uname= --gname=" ;;
+  *"GNU tar"*) TAR_OWNER_FLAGS="--owner=0 --group=0 --numeric-owner" ;;
+  *) fail "Unrecognized tar implementation; cannot strip the owner from the archive. Use bsdtar or GNU tar." ;;
+esac
+
 # COPYFILE_DISABLE stops macOS tar from adding "._" resource-fork files.
-COPYFILE_DISABLE=1 tar -C "$DIST_DIR" -czf "$TARBALL" "$BUNDLE_NAME"
+# TAR_OWNER_FLAGS is left unquoted on purpose so that it splits into options.
+# shellcheck disable=SC2086
+COPYFILE_DISABLE=1 tar -C "$DIST_DIR" $TAR_OWNER_FLAGS -czf "$TARBALL" "$BUNDLE_NAME"
+
+# Confirm the result rather than trust the options: list the archive and fail
+# if any entry shows an owner other than 0/0. bsdtar prints the owner and the
+# group as two fields ("0 0"), GNU tar as one ("0/0").
+OWNED="$(tar -tzvf "$TARBALL" | awk '!(($3 == "0" && $4 == "0") || $2 == "0/0")' | head -n 5)"
+[ -z "$OWNED" ] || fail "Archive entries still carry an owner:
+$OWNED"
 (cd "$DIST_DIR" && printf '%s  %s\n' "$(sha256_of "$BUNDLE_NAME.tar.gz")" "$BUNDLE_NAME.tar.gz" > "$BUNDLE_NAME.tar.gz.sha256")
 ok "Archive written"
 
