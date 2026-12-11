@@ -130,6 +130,17 @@ bao policy write bao-discovery bao-discovery-generated.hcl
 bao token create -policy=bao-discovery -no-default-policy -ttl=4h -orphan
 ```
 
+The discovery token is the value in the `token` row of the output of
+`bao token create`.
+
+If you administer one namespace and not the whole cluster, do the same
+inside that namespace: add `ARGS="-namespace <your namespace>"` to
+`make policy`, add `-namespace=<your namespace>` to both `bao` commands, and
+set `BAO_NAMESPACE` for the run in Step 2. The report then covers that
+namespace and its child namespaces. Settings that OpenBao serves only in the
+root namespace (for example audit devices, the Raft configuration and the
+plugin catalogue) appear as `NOT COLLECTED`; that is expected.
+
 Things to know:
 
 - Namespaces and mounts with multi-segment paths (for example `team/kv/`)
@@ -166,6 +177,21 @@ or run the binary directly:
 ```sh
 ./bin/bao-discovery
 ```
+
+`export BAO_TOKEN=...` leaves the token in the history of most shells. To
+avoid that, put the token in a file that only you can read and name the
+file instead; `BAO_TOKEN` is then not needed:
+
+```sh
+umask 077
+cat > "$HOME/discovery-token"     # paste the token, press Enter, then Ctrl-D
+make run ARGS="-token-file $HOME/discovery-token"
+rm "$HOME/discovery-token"        # after the run
+```
+
+The file is kept outside the bundle directory so that `make verify` stays
+clean. The same flag works for the administrator's token in Step 1
+(`make policy ARGS="-token-file <file>"`).
 
 Connection settings come from the usual environment variables. Each `BAO_*`
 variable has a `VAULT_*` fallback.
@@ -269,8 +295,13 @@ report.
 
 ## Step 4: Share the output and clean up
 
-1. Send the whole output directory to your migration contact through the
-   channel you agreed on.
+1. Send the directory of the discovery run, with its three files, to your
+   migration contact through the channel you agreed on. That is the
+   directory named at the end of the run, by default
+   `bao-discovery-output/<UTC timestamp>/`. If you ran the tool more than
+   once, send the latest complete run. The directory that ends in `-policy`
+   holds only the request log of Step 1; it is for your own records and
+   does not need to be sent.
 2. Revoke the token: `bao token revoke <token>` (or let its TTL expire).
 3. Delete the policy: `bao policy delete bao-discovery`. It describes the
    mounts as they were when it was generated, so do not keep it for a later
