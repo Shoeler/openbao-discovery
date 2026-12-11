@@ -249,6 +249,7 @@ make build-all     # writes bin/bao-discovery-<os>-<arch> for Linux, macOS, Wind
 | `docs/` | What is collected, and the report format. |
 | `Makefile` | Build, test, verify, and run targets. |
 | `MANIFEST.sha256` | Checksums of every file, used by `make verify`. |
+| `LICENSE` | Apache License 2.0. |
 | `VERSION` | The version of this bundle. It is stamped into the binary and the report. |
 
 ## Troubleshooting
@@ -263,3 +264,7 @@ make build-all     # writes bin/bao-discovery-<os>-<arch> for Linux, macOS, Wind
 | A namespace is `NOT COLLECTED` as "API-locked" or "being deleted" | The tool does not query locked or tainted namespaces. Have a locked namespace unlocked if it is in scope, then run again. |
 | The run takes very long | A large KV store. Lower the work with `-max-kv-secrets`, or skip it with `-skip kv`, and tell your migration contact. |
 | `make verify` reports a mismatch | A file changed after the bundle was created. Ask for the bundle again. |
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

@@ -42,7 +42,7 @@ Output, under `dist/` (ignored by git):
 | `docs/WHAT_IS_COLLECTED.md`, `docs/REPORT_FORMAT.md` | Same paths. |
 | `VERSION` | Generated. |
 | `MANIFEST.sha256` | Generated. Checksums of every file, used by the customer's `make verify`. |
-| `LICENSE` | Copied if the file exists at the repository root. |
+| `LICENSE` | `LICENSE` (Apache License 2.0). |
 
 Not in the bundle: `lab/`, `cmd/bao-seed/`, `internal/seed/`, `scripts/`,
 `docs/LAB.md`, this file, the repository `README.md`, the repository
@@ -100,8 +100,8 @@ UPDATE_DOCS=1 go test ./internal/discovery/ -run TestDocumentationMatchesCatalog
 3. Run `make customer-bundle VERSION=<version>`.
 4. Open `dist/bao-discovery-<version>/README.md` and follow it as the customer
    would: `make verify`, `make test`, `make build`.
-5. Decide on a license. No `LICENSE` file exists in this repository yet; add
-   one at the repository root and it will be included automatically.
+5. Confirm that `LICENSE` (Apache License 2.0) is in the staged bundle. The
+   file carries no copyright notice; add one if the copyright holder requires it.
 6. Send the archive and, separately, the checksum.
 
 ## What comes back

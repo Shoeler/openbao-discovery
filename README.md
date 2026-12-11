@@ -168,3 +168,7 @@ about OpenBao behavior were checked against OpenBao 2.7.3. Claims about what
 Vault Enterprise supports are worded as "verify" where they were not tested
 against a Vault Enterprise cluster. Confirm them against the target Vault
 version before you rely on them.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
